@@ -1,4 +1,13 @@
 # ================= updater.py — обновления ContRolleR =================
+#  Теперь обновления берутся с GitHub Releases.
+#
+#  UPDATE_PUBLIC — это «владелец/репозиторий» (например controller-company/ContRolleR).
+#  Как это работает:
+#    1) version.json лежит в корне репозитория (ветка main) — там же, где исходники.
+#    2) exe кладётся как ассет релиза (Releases -> New release -> ContRolleR.exe).
+#    3) Скачивание идёт по ссылке releases/latest/download/<имя exe>.
+#  Если UPDATE_PUBLIC — ссылка Яндекса (disk.yandex.ru), работает старый путь:
+#  ничего у старых установок не отвалится на переходе.
 
 import json
 import os
@@ -12,11 +21,12 @@ import urllib.request
 TIMEOUT_SEC = 12
 NOTES_FILE = "update_notes.json"
 
-# Публичная папка Яндекс Диска (диск.yandex.ru -> папка -> «Поделиться» ->
-# скопировать ссылку). Внутри папки должны лежать version.json и ContRolleR.exe
-UPDATE_PUBLIC = "https://disk.yandex.ru/d/aP8acjdDjQyYXQ"
+# «владелец/репозиторий» на GitHub (или ссылка Яндекса — старый режим)
+UPDATE_PUBLIC = "controller-company/ContRolleR"
 
 APP_EXE_NAME = "ContRolleR.exe"
+
+
 def own_exe_name():
     """Имя запущенного exe — оригинал и двойник качают каждый своё."""
     if getattr(sys, "frozen", False):
@@ -32,6 +42,13 @@ def pick_size(manifest):
     return int(info or 0)
 
 
+def _fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
+        return resp.read()
+
+
+# ------------------------- Яндекс (старый режим) ---------------------
 
 def ya_direct(public_url, path):
     """Прямая ссылка на файл внутри публичной папки Яндекса."""
@@ -43,11 +60,48 @@ def ya_direct(public_url, path):
         return json.loads(resp.read()).get("href")
 
 
-def _fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
-        return resp.read()
+# ------------------------- GitHub Releases ---------------------------
 
+def _is_github(public_url):
+    """True, если UPDATE_PUBLIC — путь «владелец/репозиторий»."""
+    return "://" not in str(public_url)
+
+
+def _gh_manifest_from_release(info, repo):
+    """Собирает манифест из ответа GitHub API о последнем релизе."""
+    exe = own_exe_name()
+    size = 0
+    for a in info.get("assets") or []:
+        if a.get("name") == exe:
+            size = int(a.get("size") or 0)
+            break
+    body = info.get("body") or ""
+    added, changed = [], []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("*"):
+            changed.append(line.lstrip("* ").strip())
+        else:
+            added.append(line.lstrip("- ").strip())
+    return {
+        "version": str(info.get("tag_name") or "").lstrip("v"),
+        "size_bytes": size,
+        "added": added,
+        "changed": changed,
+        "_repo": repo,
+    }
+
+
+def _gh_release_manifest(repo):
+    """Запасной путь: манифест из последнего релиза через GitHub API."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    data = _fetch(url)
+    return _gh_manifest_from_release(json.loads(data.decode("utf-8")), repo)
+
+
+# ------------------------- Сравнение версий --------------------------
 
 def version_tuple(s):
     try:
@@ -69,15 +123,30 @@ def human_size(n):
 
 
 def check_update(public_url, current_version):
-    """Скачивает version.json (это килобайты) и сравнивает версии.
+    """Проверяет наличие новой версии.
+
+    GitHub-режим: сначала version.json из корня репозитория (raw.githubusercontent),
+    если его нет — манифест из последнего релиза (GitHub API).
+    Яндекс-режим: version.json из публичной папки, как раньше.
 
     Возвращает манифест, если есть новая версия, иначе None.
     Бросает исключение, если ссылка не настроена или сеть недоступна.
     """
     if not public_url:
         raise RuntimeError("ссылка на обновления не настроена")
-    href = ya_direct(public_url, "version.json")
-    manifest = json.loads(_fetch(href).decode("utf-8"))
+
+    if not _is_github(public_url):
+        href = ya_direct(public_url, "version.json")
+        manifest = json.loads(_fetch(href).decode("utf-8"))
+    else:
+        try:
+            raw = (f"https://raw.githubusercontent.com/{public_url}"
+                   f"/main/version.json")
+            manifest = json.loads(_fetch(raw).decode("utf-8"))
+            manifest.setdefault("_repo", public_url)
+        except Exception:
+            manifest = _gh_release_manifest(public_url)
+
     if version_tuple(manifest.get("version", "")) <= version_tuple(current_version):
         return None
     return manifest
@@ -89,9 +158,18 @@ def temp_path():
 
 
 def download_update(public_url, manifest, dest, progress=None):
-    """Скачивает exe со СВОИМ именем из публичной папки и проверяет целостность."""
+    """Скачивает exe со СВОИМ именем и проверяет целостность.
+
+    GitHub: releases/latest/download/<имя exe> (redirect на ассет релиза).
+    Яндекс: прямая ссылка из публичной папки.
+    """
     name = own_exe_name()
-    href = ya_direct(public_url, name)
+    if _is_github(public_url):
+        href = (f"https://github.com/{public_url}"
+                f"/releases/latest/download/{urllib.parse.quote(name)}")
+    else:
+        href = ya_direct(public_url, name)
+
     total = pick_size(manifest)
     req = urllib.request.Request(href, headers={"User-Agent": "Mozilla/5.0"})
     got = 0
@@ -111,7 +189,6 @@ def download_update(public_url, manifest, dest, progress=None):
         os.remove(dest)
         raise RuntimeError("файл скачался не полностью")
     return dest
-
 
 
 def _base_dir():
@@ -141,41 +218,29 @@ def load_notes():
 def apply_and_restart(new_exe):
     """Подменяет exe через служебный bat и перезапускает приложение.
 
-    Старая версия сохраняется как ContRolleR.exe.old — если новая вдруг
-    не запустится, её можно запустить вручную и всё вернётся.
+    Старая версия сохраняется как <имя>_old.exe, чтобы её можно было
+    вернуть вручную, если новая не запустится. В dev-режиме (запуск из
+    Python) просто перезапускает скрипт.
     """
     if not getattr(sys, "frozen", False):
-        return False   # из исходников exe так не подменить
-    exe = os.path.abspath(sys.executable)
-    new = os.path.abspath(new_exe)
-    if not os.path.exists(new):
-        return False
-    old = exe + ".old"
-    bat = os.path.join(tempfile.gettempdir(), "controller_update.bat")
-    bat_text = (
-        "@echo off\r\n"
-        "timeout /t 2 /nobreak >nul\r\n"
-        f'if exist "{old}" del /f /q "{old}"\r\n'
-        f'move /y "{exe}" "{old}" >nul\r\n'
-        f'move /y "{new}" "{exe}" >nul\r\n'
-        f'start "" "{exe}"\r\n'
-        'del /f /q "%~f0"\r\n'
-    )
-    with open(bat, "w", encoding="cp866", errors="replace") as f:
-        f.write(bat_text)
+        # Запуск из исходников: перезапуск python-скрипта
+        subprocess.Popen([sys.executable] + sys.argv)
+        os._exit(0)
+
+    cur = os.path.abspath(sys.executable)
+    new_exe = os.path.abspath(new_exe)
+    old = os.path.splitext(cur)[0] + "_old.exe"
+    bat = os.path.join(tempfile.gettempdir(), "controllerr_update.bat")
+
+    with open(bat, "w", encoding="ascii") as f:
+        f.write("@echo off\n")
+        f.write("timeout /t 2 /nobreak >nul\n")
+        f.write(f'del "{old}" 2>nul\n')
+        f.write(f'move /y "{cur}" "{old}" 2>nul\n')
+        f.write(f'move /y "{new_exe}" "{cur}"\n')
+        f.write(f'start "" "{cur}"\n')
+        f.write(f'del "%~f0"\n')
+
     subprocess.Popen(["cmd", "/c", bat],
                      creationflags=subprocess.CREATE_NO_WINDOW)
-    time.sleep(0.5)
     os._exit(0)
-
-
-def cleanup_after_success():
-    """Приложение успешно стартовало — старый exe.old больше не нужен."""
-    if not getattr(sys, "frozen", False):
-        return
-    old = sys.executable + ".old"
-    if os.path.exists(old):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
