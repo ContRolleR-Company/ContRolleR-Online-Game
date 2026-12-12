@@ -38,13 +38,158 @@ import http.server
 import winreg
 import weather  # модуль вкладки «Погода» (файл weather.py рядом)
 import updater
-
-
 def resource_path(name):
     """Путь к файлу ресурса: работает и при запуске из Python,
     и внутри exe, собранного PyInstaller (--onefile)."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
+
+
+
+def _ico_bmp_to_png(blob):
+    """BMP-запись внутри ICO → base64 PNG. Понимает 32-бит, 24-бит и
+    палитровые 8-бит картинки, применяет AND-маску прозрачности.
+    Только struct и zlib — Pillow не нужен; при любой ошибке None."""
+    try:
+        import struct as _s
+        import zlib
+        if blob[:4] != b"(\x00\x00\x00":
+            return None
+        w, h, _planes, bpp = _s.unpack("<iiHH", blob[4:16])
+        if w <= 0 or h <= 0 or bpp not in (8, 24, 32):
+            return None
+        h2 = h // 2                       # в ICO высота удвоена: картинка + маска
+        off = 40
+        palette = []
+        if bpp == 8:
+            try:
+                clr_used = _s.unpack("<I", blob[32:36])[0] or 256
+            except Exception:
+                clr_used = 256
+            for idx in range(clr_used):
+                b_, g_, r_ = blob[40 + idx * 4:43 + idx * 4]
+                palette.append((r_, g_, b_))
+            off = 40 + clr_used * 4
+        row_bytes = {8: w, 24: w * 3, 32: w * 4}[bpp]
+        stride = ((row_bytes + 3) // 4) * 4
+        mask_stride = ((w + 31) // 32) * 4
+        mask_off = off + stride * h2
+        rows = []
+        need_mask = bpp in (8, 24)
+        for y in range(h2):
+            line = blob[off + (h2 - 1 - y) * stride: off + (h2 - y) * stride]
+            if len(line) < stride:
+                return None
+            mask = b""
+            if need_mask:
+                mask = blob[mask_off + (h2 - 1 - y) * mask_stride:
+                            mask_off + (h2 - y) * mask_stride]
+            row = bytearray()
+            for x in range(w):
+                if bpp == 32:
+                    b_, g_, r_ = line[x * 4], line[x * 4 + 1], line[x * 4 + 2]
+                    a_ = line[x * 4 + 3]
+                elif bpp == 24:
+                    b_, g_, r_ = line[x * 3], line[x * 3 + 1], line[x * 3 + 2]
+                    a_ = 255
+                else:
+                    if not palette:
+                        return None
+                    r_, g_, b_ = palette[line[x] % len(palette)]
+                    a_ = 255
+                if mask and (mask[x // 8] >> (7 - x % 8)) & 1:
+                    a_ = 0
+                row += bytes((r_, g_, b_, a_))
+            rows.append(bytes(row))
+        # 32-бит, где вся альфа нулевая: прозрачность по AND-маске
+        if bpp == 32 and not any(r[3] for r in rows):
+            for y in range(h2):
+                mask = blob[mask_off + (h2 - 1 - y) * mask_stride:
+                            mask_off + (h2 - y) * mask_stride]
+                row = bytearray(rows[y])
+                for x in range(w):
+                    if not (mask[x // 8] >> (7 - x % 8)) & 1:
+                        row[x * 4 + 3] = 255
+                rows[y] = bytes(row)
+
+        def _chunk(typ, body):
+            return (_s.pack(">I", len(body)) + typ + body +
+                    _s.pack(">I", zlib.crc32(typ + body) & 0xFFFFFFFF))
+
+        raw = b"".join(b"\x00" + r for r in rows)
+        out = b"\x89PNG\r\n\x1a\n"
+        out += _chunk(b"IHDR", _s.pack(">IIBBBBB", w, h2, 8, 6, 0, 0, 0))
+        out += _chunk(b"IDAT", zlib.compress(raw, 6))
+        out += _chunk(b"IEND", b"")
+        return base64.b64encode(out).decode("ascii")
+    except Exception:
+        return None
+
+
+ICO_NAMES = ("icon_real.ico", "icon_real.jpg", "icon_real.jpeg",
+             "icon_real.jfif", "icon_real.png", "icon.png")
+
+
+def ico_png_b64():
+    """Ищет иконку рядом с программой (icon_real.ico / .jpg / .jpeg /
+    .jfif / .png / icon.png) и возвращает base64 самой крупной картинки.
+    Понимает: PNG-файл, JPEG-файл (даже названный .ico), ICO с записями
+    PNG и ICO с BMP-записями (8/24/32 бит + AND-маска). Если ничего не
+    нашлось — None (на заставке запасная пиктограмма), а в консоли
+    будет понятно, что искали и что не сработало."""
+    try:
+        found_any = False
+        for name in ICO_NAMES:
+            path = resource_path(name)
+            if not os.path.exists(path):
+                continue
+            found_any = True
+            with open(path, "rb") as f:
+                data = f.read()
+            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                print(f"Иконка: {name} — PNG, загружена")
+                return base64.b64encode(data).decode("ascii")
+            if data[:3] == b"\xff\xd8\xff":
+                print(f"Иконка: {name} — JPEG, загружена")
+                return base64.b64encode(data).decode("ascii")
+            if len(data) >= 6 and data[:4] == b"\x00\x00\x01\x00":
+                import struct as _s
+                cnt = _s.unpack("<H", data[4:6])[0]
+                entries = []
+                off = 6
+                for _ in range(cnt):
+                    if off + 16 > len(data):
+                        break
+                    bw, bh, _c, _r, _p, _bpp, size_, offset = \
+                        _s.unpack("<BBBBHHII", data[off:off + 16])
+                    off += 16
+                    w_, h_ = (bw or 256), (bh or 256)
+                    entries.append((w_ * h_, offset, size_))
+                entries.sort(reverse=True)   # от крупной к мелкой
+                for _area, offset, size_ in entries:
+                    if size_ <= 0 or offset + size_ > len(data):
+                        continue
+                    blob = data[offset:offset + size_]
+                    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+                        print(f"Иконка: {name} — ICO с PNG-записью, загружена")
+                        return base64.b64encode(blob).decode("ascii")
+                    if blob[:3] == b"\xff\xd8\xff":
+                        print(f"Иконка: {name} — ICO с JPEG-записью, загружена")
+                        return base64.b64encode(blob).decode("ascii")
+                    bmp = _ico_bmp_to_png(blob)
+                    if bmp:
+                        print(f"Иконка: {name} — ICO с BMP-записью, загружена")
+                        return bmp
+                print(f"Иконка: {name} — ICO прочитан, но ни одна запись "
+                      f"не распозналась")
+        if not found_any:
+            print("Иконка: рядом с программой нет icon_real.ico "
+                  "(или icon_real.png/jpg/jfif) — на заставке запасная "
+                  "пиктограмма. Положи файл рядом с main.py.")
+        return None
+    except Exception as e:
+        print("Иконка: не удалось прочитать:", e)
+        return None
 
 
 def _data_dir():
@@ -173,12 +318,85 @@ FRIENDS_SERVER_URL = ""   # адрес сервера друзей — впиш�
 SESSION_STARTED = time.time()
 
 SETTINGS_FILE = _data_file("settings.json")
-APP_VERSION = "1.8.0"          # <-- поднимай при каждом выпуске обновления
+APP_VERSION = "1.9.0"          # <-- поднимай при каждом выпуске обновления
 UPDATE_STATE = {"available": None}   # манифест доступного обновления
 
+# ==== 1.4 ЗВУКИ УВЕДОМЛЕНИЙ ====
+# Звуки генерируются кодом при запуске — никаких внешних файлов,
+# после сборки exe они всегда внутри.
+import struct as _struct
+import wave as _wave
+import io as _io
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+
+def _tone(freq, ms, vol=0.45, sr=22050):
+    n = int(sr * ms / 1000)
+    fade = max(1, n // 4)
+    out = bytearray()
+    for i in range(n):
+        k = i / fade if i < fade else (n - i) / fade
+        a = min(1.0, k) * vol
+        out += _struct.pack("<h", int(32767 * a *
+                            math.sin(2 * math.pi * freq * i / sr)))
+    return bytes(out)
+
+
+def _wav(*tones):
+    buf = _io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(22050)
+        for t in tones:
+            w.writeframes(t)
+    return buf.getvalue()
+
+
+SND_MSG = _wav(_tone(880, 90), _tone(1318, 170))          # новое сообщение
+SND_FRIEND = _wav(_tone(660, 90), _tone(880, 90),
+                  _tone(1046, 210))                        # заявка в друзья
+
+
+# Играем из wav-файла во временной папке: SND_MEMORY вместе с
+# SND_ASYNC ненадёжен — буфер может собрать сборщик мусора, и звук
+# умирает молча. Файл живёт всегда — проблема исчезает.
+_SND_DIR = _data_dir()
+SND_FILES = {}
+
+
+def _init_sounds():
+    for key, data in (("msg", SND_MSG), ("friend", SND_FRIEND)):
+        try:
+            path = os.path.join(_SND_DIR, f"notify_{key}.wav")
+            if not os.path.exists(path):
+                with open(path, "wb") as f:
+                    f.write(data)
+            SND_FILES[key] = path
+        except Exception:
+            pass
+
+
+_init_sounds()
+
+
+def play_notify(kind="msg"):
+    if not winsound:
+        return
+    path = SND_FILES.get(kind)
+    if not path:
+        return
+    try:
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+    except Exception:
+        pass
+
 # Загрузочный экран (splash): фразы и тайминги
-SPLASH_STEPS = 8        # сколько фраз показать за один запуск (~8 сек)
-SPLASH_STEP_SEC = 1.0   # сколько секунд держится каждая фраза
+SPLASH_STEPS = 4        # 4 фразы по 0.8 сек — заставка ~3.8 секунды
+SPLASH_STEP_SEC = 0.8   # сколько секунд держится каждая фраза
 SPLASH_FADE_SEC = 0.6   # длительность затухания экрана
 SPLASH_SKIP = {"fast": False}   # F4 во время загрузки — быстрый старт
 
@@ -332,6 +550,12 @@ LANGS = [
 ]
 
 UI = {
+    'friends_info_title': {"ru": "Друзья и статусы"},
+    'friends_info_body': {"ru": "Как это работает:\nТвой ID — вечный (12 знаков). Скопируй его и передай другу, а его ID введи в поле выше. Входящую заявку можно принять или отклонить, друга — удалить. Если у нового ID тот же SteamID, что у кого-то из друзей, заявка отклоняется — защита от двойников.\n\nЧто МОЖНО в чате:\nТекст: Enter — отправить, Shift+Enter — новая строка. Пять личных эмодзи: [:Snowie:], [:NewyearTree:], [:Scarf:], [:Deer:], [:Klaus:]. Картинки до 4 МБ (PNG, JPG, JPEG, GIF, WebP, BMP) — клик по картинке открывает её в полном размере. Сообщения на другом языке переводятся автоматически.\n\nЧто НЕЛЬЗЯ:\nСсылки на подозрительные домены, IP-адреса вместо сайта и фишинг — ChatGuard их не пропустит, в чате появится системное сообщение. Сторонние эмодзи (Win+.) не поддерживаются. Картинки тяжелее 4 МБ не отправятся. Сейчас сообщения хранятся только у тебя — доставка между компьютерами появится вместе с сервером друзей.\n\nСтатусы в сети (цветная точка у аватара):\n\U0001F7E2 В сети\n\U0001F534 Не был(а) в сети 5 минут — 6 часов\n\U0001F7E3 Не был(а) в сети 6 — 24 часа\n\U0001F7E1 Не был(а) в сети 1 — 5 дней\n\u26AA Не был(а) в сети больше 5 дней"},
+    'profile_info_title': {"ru": "Об аватаре и профиле"},
+    'profile_info_body': {"ru": "Что МОЖНО:\nСоздать профиль без входа (имя задаётся один раз) или войти через Яндекс / Google — имя и аватар подтянутся из аккаунта. Сменить или убрать аватар: до 5 МБ, форматы PNG, JPG, WebP. Картинка проверяется на правила содержания — при нарушении появится сообщение «Упс..вы нарушаете правила, смените аватар!».\n\nЕщё можно: сохранить прогресс в облако (библиотека, часы, тема — откроются на другом компьютере), экспортировать профиль в файл profile_backup.json и импортировать его обратно, выйти из профиля.\n\nЧто НЕЛЬЗЯ:\nИмя после создания не редактируется — при входе через сервис оно возьмётся из аккаунта сервиса. Перенести прогресс без облака или экспортированного файла нельзя. Кнопка «Выйти» удаляет локальный профиль, но копия в облаке остаётся."},
+    'create_info_title': {"ru": "О создании профиля"},
+    'create_info_body': {"ru": "Профиль работает без входа в аккаунт: придумайте имя и нажмите «Создать». Позже можно сменить аватар, сохранить прогресс в облако, экспортировать или импортировать профиль и выйти из него."},
     'sidebar_steam': {
         "ru": "Steam apps",
         "uk": "Steam apps",
@@ -549,7 +773,7 @@ UI = {
         "it": "Online",
     },
     'presence_idle5': {
-        "ru": "Бездействует больше 5 минут",
+        "ru": "Не был(а) в сети 5 минут — 6 часов",
         "uk": "Бездіє понад 5 хвилин",
         "en": "Inactive for over 5 minutes",
         "es": "Inactivo por más de 5 minutos",
@@ -561,7 +785,7 @@ UI = {
         "it": "Inattivo da oltre 5 minuti",
     },
     'presence_hours': {
-        "ru": "Неактивен несколько часов",
+        "ru": "Не был(а) в сети 6 — 24 часа",
         "uk": "Неактивний кілька годин",
         "en": "Inactive for several hours",
         "es": "Inactivo por varias horas",
@@ -573,7 +797,7 @@ UI = {
         "it": "Inattivo da diverse ore",
     },
     'presence_3days': {
-        "ru": "Был(а) в сети 3 дня назад",
+        "ru": "Не был(а) в сети 1 — 5 дней",
         "uk": "Був(ла) у мережі 3 дні тому",
         "en": "Last seen 3 days ago",
         "es": "Visto hace 3 días",
@@ -585,7 +809,7 @@ UI = {
         "it": "Visto 3 giorni fa",
     },
     'presence_long': {
-        "ru": "Был(а) в сети давно",
+        "ru": "Не был(а) в сети больше 5 дней",
         "uk": "Був(ла) у мережі давно",
         "en": "Last seen a long time ago",
         "es": "Visto hace mucho tiempo",
@@ -836,7 +1060,130 @@ def apply_theme(name):
     save_settings(data)
 
 
-# ================= 3. STEAM-ЛОГИКА =================
+# ================= 2.5. НОВОГОДНИЙ РЕЖИМ =================
+def festive_by_date():
+    t = time.localtime()
+    return t.tm_mon == 12 or (t.tm_mon == 1 and t.tm_mday <= 14)
+
+
+def festive_active():
+    try:
+        return bool(load_settings().get("festive", festive_by_date()))
+    except Exception:
+        return festive_by_date()
+
+
+GARLAND_COLORS = ["#FF5252", "#FFD740", "#69F0AE", "#40C4FF", "#B388FF"]
+
+
+def build_garland():
+    """Каждая лампочка дышит по своей синусоиде: свои фаза и скорость,
+    плюс случайные вспышки-иски. Живой свет, не «бегущий огонёк»."""
+    lights, meta = [], []
+    rnd = random.Random(777)
+    for i in range(18):
+        col = GARLAND_COLORS[i % len(GARLAND_COLORS)]
+        c = ft.Container(
+            width=9, height=9, border_radius=5,
+            bgcolor=ft.Colors.with_opacity(0.4, col),
+            shadow=ft.BoxShadow(blur_radius=6, color=col,
+                                offset=ft.Offset(0, 0)))
+        lights.append(c)
+        meta.append({"col": col, "ph": rnd.uniform(0, 6.28),
+                     "spd": rnd.uniform(0.9, 2.2),
+                     "next_flash": rnd.uniform(2, 8)})
+
+    garland = ft.Container(
+        content=ft.Row(lights, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        padding=ft.padding.only(left=20, right=20, top=2),
+    )
+
+    def loop():
+        t0 = time.monotonic()
+        while True:
+            t = time.monotonic() - t0
+            for i, c in enumerate(lights):
+                m = meta[i]
+                glow = 0.30 + 0.70 * (0.5 + 0.5 *
+                       math.sin(t * m["spd"] * 2 + m["ph"]))
+                if t >= m["next_flash"]:
+                    glow = 1.0
+                    m["next_flash"] = t + random.uniform(3, 9)
+                c.bgcolor = ft.Colors.with_opacity(
+                    0.25 + 0.75 * glow, m["col"])
+                c.shadow = ft.BoxShadow(
+                    blur_radius=4 + 12 * glow, color=m["col"],
+                    offset=ft.Offset(0, 0))
+            # один апдейт на все 18 лампочек: ~4 кадра в секунду —
+            # глазу разницы не видно, а окну заметно легче
+            try:
+                garland.update()
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+    threading.Thread(target=loop, daemon=True).start()
+    return garland
+
+
+
+def build_snow_overlay():
+    """Слой падающего снега поверх окна: 48 снежинок, честные 30 кадров
+    в секунду (поток спит ровно столько, сколько осталось до кадра),
+    движение по реальному времени — полёт плавный на любой машине.
+    Слой не перехватывает клики и обновляет только себя."""
+    rnd = random.Random(2024)
+    flakes, meta = [], []
+    W, H = 1280.0, 720.0
+    for _ in range(48):
+        glyph = rnd.choice(["❄", "❅", "❆", "•", "•"])
+        size = rnd.randint(8, 16)
+        op = rnd.uniform(0.25, 0.85)
+        f = ft.Container(
+            content=ft.Text(glyph, size=size,
+                            color=ft.Colors.with_opacity(op, "#FFFFFF")),
+            rotate=0)
+        flakes.append(f)
+        meta.append({
+            "x": rnd.uniform(0, W), "y": rnd.uniform(-H, 0),
+            "spd": rnd.uniform(28, 75),        # пикселей в секунду вниз
+            "amp": rnd.uniform(8, 30),         # размах покачивания
+            "ph": rnd.uniform(0, 6.28),        # фаза качания
+            "sway": rnd.uniform(0.4, 1.2),     # скорость качания
+            "rot": rnd.uniform(0.5, 2.0),      # скорость вращения
+        })
+
+    layer = ft.Stack(flakes, expand=True)
+    last = {"t": time.time()}
+
+    def loop():
+        frame = 1.0 / 30.0
+        while True:
+            t0 = time.time()
+            dt = min(0.1, t0 - last["t"])
+            last["t"] = t0
+            for f, m in zip(flakes, meta):
+                m["y"] += m["spd"] * dt
+                if m["y"] > H + 12:
+                    m["y"] = -14
+                    m["x"] = rnd.uniform(0, W)
+                m["x"] += math.sin(t0 * m["sway"] + m["ph"]) * m["amp"] * dt
+                f.left = max(-12, m["x"] % (W + 24))
+                f.top = m["y"]
+                try:
+                    f.rotate = (t0 * m["rot"]) % 6.28
+                except Exception:
+                    pass
+            try:
+                layer.update()
+            except Exception:
+                pass
+            spent = time.time() - t0
+            time.sleep(max(0.0, frame - spent))
+
+    threading.Thread(target=loop, daemon=True).start()
+    return layer
+
 
 def find_steam_root():
     """Настоящий путь установки Steam из реестра Windows."""
@@ -1057,6 +1404,31 @@ def close_dialog(dlg):
             dlg.page.update()
         except Exception:
             pass
+
+
+def open_info_dialog(page, title, body):
+    dlg = ft.AlertDialog(
+        modal=True,
+        bgcolor=PAL["card"],
+        title=ft.Text(title, size=18, weight=ft.FontWeight.BOLD,
+                      color=PAL["text"]),
+        content=ft.Text(body, size=14, color=PAL["text_sec"]),
+        actions=[ft.TextButton(T("chat_close"),
+                               on_click=lambda e: close_dialog(dlg))],
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
+    try:
+        open_dialog(page, dlg)
+    except Exception:
+        pass
+
+
+def _info_btn(tkey, bkey):
+    return ft.IconButton(
+        icon=ft.Icons.INFO_OUTLINED, icon_size=18,
+        icon_color=PAL["text_sec"], tooltip=T(tkey),
+        on_click=lambda ev: open_info_dialog(
+            ev.page, T(tkey), T(bkey)))
 
 
 def steam_key_valid(key):
@@ -1396,6 +1768,362 @@ def game_image(g, width, height):
     return img
 
 
+# ==== 4.1 УСТАНОВЩИК ИГР: диски, папка ContRolleR_downoload, прогресс ====
+# Манифест установки — JSON со списком файлов игры, лежит на твоём
+# controlleronline.ru. Как только адрес впишем, кнопка «Установить»
+# качает файлы сама; пока адрес пуст — честно передаём установку Steam.
+INSTALL_MANIFEST_URL = ""
+INSTALL_DIR_NAME = "ContRolleR_downoload"
+PAGE_HOLDER = {"page": None}
+
+# ==== угловые уведомления о новых сообщениях ====
+TAB_HOOK = {}                      # главное окно регистрирует здесь switch
+PENDING_CHAT_OPEN = {"fid": None}  # чат, который надо открыть после прыжка на Друзей
+POPUP_STATE = {"ctrl": None}       # текущая карточка уведомления
+OPEN_CHAT_STATE = {"fid": None}    # чат, открытый прямо сейчас
+import shutil
+
+
+
+
+def show_message_popup(fid, text=""):
+    """Угловая карточка о новом сообщении: аватар, ник, превью текста.
+    Живёт 6 секунд и тает сама; клик по телу — вкладка Друзья
+    и автооткрытие чата; крестик — просто закрыть."""
+    page = PAGE_HOLDER.get("page")
+    if page is None:
+        return
+    try:
+        # чат с этим человеком уже открыт — не дёргаем пользователя
+        if OPEN_CHAT_STATE.get("fid") == fid:
+            return
+        # старую карточку, если висит, — снимаем
+        old = POPUP_STATE.get("ctrl")
+        if old is not None:
+            try:
+                page.overlay.remove(old)
+            except Exception:
+                pass
+
+        nick = friend_title(fid)
+        prev = (text or "").strip().replace(chr(10), " ")
+        if len(prev) > 64:
+            prev = prev[:64] + "…"
+
+        def _remove(e=None):
+            try:
+                if POPUP_STATE.get("ctrl") is card:
+                    try:
+                        page.overlay.remove(card)
+                    except Exception:
+                        pass
+                    POPUP_STATE["ctrl"] = None
+                    page.update()
+            except Exception:
+                pass
+
+        def _go(e=None):
+            _remove()
+            PENDING_CHAT_OPEN["fid"] = fid
+            sw = TAB_HOOK.get("switch")
+            if sw:
+                try:
+                    sw("friends")
+                except Exception:
+                    pass
+
+        card = ft.Container(
+            content=ft.Row([
+                ft.Container(
+                    content=ft.Row([
+                        friend_avatar_widget(fid, radius=18),
+                        ft.Column([
+                            ft.Text(nick, size=13, weight=ft.FontWeight.BOLD,
+                                    color=PAL["text"], max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS),
+                            ft.Text(prev, size=12, color=PAL["text_sec"],
+                                    max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS),
+                        ], spacing=2, expand=True),
+                    ], spacing=10),
+                    expand=True,
+                    on_click=_go,
+                ),
+                ft.IconButton(ft.Icons.CLOSE, icon_size=14,
+                              icon_color=PAL["text_sec"],
+                              tooltip="Закрыть", on_click=_remove),
+            ], spacing=4),
+            bgcolor=PAL["card"],
+            border=ft.border.all(1, PAL.get("border", PAL["card"])),
+            border_radius=12,
+            padding=10,
+            width=300,
+            right=20,
+            top=20,
+            shadow=ft.BoxShadow(
+                blur_radius=18, spread_radius=0,
+                color=ft.Colors.with_opacity(0.35, "#000000"),
+                offset=ft.Offset(0, 4)),
+        )
+        page.overlay.append(card)
+        POPUP_STATE["ctrl"] = card
+        try:
+            page.update()
+        except Exception:
+            pass
+
+        def _fade():
+            try:
+                time.sleep(6)
+                if POPUP_STATE.get("ctrl") is card:
+                    card.opacity = 0
+                    try:
+                        page.update()
+                    except Exception:
+                        pass
+                    time.sleep(0.3)
+                    _remove()
+            except Exception:
+                pass
+
+        threading.Thread(target=_fade, daemon=True).start()
+    except Exception as ex:
+        print("Уведомление: ошибка:", ex)
+
+
+def list_windows_drives():
+    """Все логические диски Windows со свободным местом в байтах.
+    Вызовы ядра напрямую — без сторонних зависимостей."""
+    out = []
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        buf = ctypes.create_unicode_buffer(1024)
+        if k32.GetLogicalDriveStringsW(1023, buf):
+            for d in buf.value.split("\x00"):
+                if not d or not d.endswith("\\"):
+                    continue
+                free = ctypes.c_ulonglong(0)
+                total = ctypes.c_ulonglong(0)
+                if k32.GetDiskFreeSpaceExW(ctypes.c_wchar_p(d),
+                                           ctypes.byref(free),
+                                           ctypes.byref(total), None):
+                    out.append({"path": d, "free": free.value})
+    except Exception:
+        pass
+    if not out:
+        for d in ("C:\\", "D:\\"):
+            if os.path.isdir(d):
+                out.append({"path": d, "free": 0})
+    return out
+
+
+def _fmt_size(n):
+    n = float(n)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return f"{int(n)} Б" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def _fmt_eta(sec):
+    sec = int(sec)
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} ч {m} мин"
+    if m:
+        return f"{m} мин {s} с"
+    return f"{s} с"
+
+
+def _safe_name(name):
+    keep = "".join(ch if (ch.isalnum() or ch in " ._-()") else "_"
+                   for ch in str(name))
+    return (keep.strip()[:60] or "game").strip(" .")
+
+
+def _install_start(page, game_name, appid, drive):
+    """Папка на выбранном диске + панель прогресса + загрузка в фоне."""
+    urls = []
+    if INSTALL_MANIFEST_URL:
+        try:
+            url = INSTALL_MANIFEST_URL.replace("{appid}", str(appid))
+            with urllib.request.urlopen(url, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            urls = [f for f in data.get("files", []) if f.get("url")]
+        except Exception as ex:
+            print("Манифест установки недоступен:", ex)
+    if not urls:
+        webbrowser.open(f"steam://install/{appid}")
+        return
+
+    total = sum(int(f.get("size", 0)) for f in urls) or 1
+    if drive.get("free") and total > drive["free"]:
+        err = ft.AlertDialog(
+            modal=True, title=ft.Text("Недостаточно места"),
+            content=ft.Text(f"Нужно {_fmt_size(total)}, а на {drive['path']} "
+                            f"свободно {_fmt_size(drive['free'])}."),
+            actions=[ft.TextButton("Понятно",
+                                   on_click=lambda e: close_dialog(err))])
+        open_dialog(page, err)
+        return
+
+    target = os.path.join(drive["path"], INSTALL_DIR_NAME,
+                          _safe_name(game_name))
+    st = {"cancel": False, "pct": 0.0, "label": "Подготовка…",
+          "speed": "", "eta": ""}
+    progress = ft.ProgressBar(width=330, value=0, color="#9D7BFF",
+                              bgcolor=ft.Colors.with_opacity(0.18, "#FFFFFF"))
+    lbl = ft.Text("Подготовка…", size=11, color="#CFC7FF")
+    stat = ft.Text("", size=11, color="#9A90C0")
+
+    def refresh():
+        progress.value = st["pct"]
+        lbl.value = st["label"]
+        stat.value = st["speed"] + (f"  ·  {st['eta']}" if st["eta"] else "")
+        try:
+            progress.update()
+            lbl.update()
+            stat.update()
+        except Exception:
+            pass
+
+    panel = ft.Container(
+        content=ft.Column([
+            ft.Text(f"Установка: {game_name}", size=13,
+                    weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+            progress, lbl, stat,
+            ft.Row([ft.ElevatedButton(
+                "Отменить", bgcolor="#5B2A44", color=ft.Colors.WHITE,
+                on_click=lambda e: st.__setitem__("cancel", True))],
+                alignment=ft.MainAxisAlignment.END),
+        ], spacing=6, tight=True),
+        bgcolor=ft.Colors.with_opacity(0.93, "#171126"),
+        border_radius=14, padding=14, right=20, bottom=20, width=380,
+    )
+
+    def remove_panel():
+        try:
+            page.overlay.remove(panel)
+            page.update()
+        except Exception:
+            pass
+
+    def cleanup():
+        shutil.rmtree(target, ignore_errors=True)
+
+    def worker():
+        done = 0
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as ex:
+            st["label"] = f"Нет доступа к {drive['path']}: {ex}"
+            refresh()
+            return
+        for i, f in enumerate(urls):
+            if st["cancel"]:
+                break
+            rel = str(f.get("path") or os.path.basename(str(f.get("url", "file.bin"))))
+            rel = rel.replace("\\", "/").lstrip("/").replace("..", "_")
+            dst = os.path.join(target, rel)
+            try:
+                os.makedirs(os.path.dirname(dst) or target, exist_ok=True)
+            except Exception:
+                pass
+            st["label"] = f"Файл {i + 1} из {len(urls)}: {os.path.basename(rel)}"
+            refresh()
+            try:
+                req = urllib.request.Request(
+                    f["url"], headers={"User-Agent": "ContRolleR/" + APP_VERSION})
+                with urllib.request.urlopen(req, timeout=30) as r, \
+                        open(dst, "wb") as w:
+                    lt, lb, sp = time.time(), 0, 0.0
+                    while True:
+                        if st["cancel"]:
+                            break
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        w.write(chunk)
+                        done += len(chunk)
+                        lb += len(chunk)
+                        now = time.time()
+                        if now - lt >= 0.4:
+                            sp = lb / max(now - lt, 0.001)
+                            lt, lb = now, 0
+                            st["pct"] = done / total
+                            st["speed"] = f"{_fmt_size(sp)}/с"
+                            st["eta"] = _fmt_eta((total - done) / sp) if sp else ""
+                            refresh()
+            except Exception as ex:
+                st["label"] = f"Ошибка загрузки: {ex}"
+                st["speed"] = st["eta"] = ""
+                refresh()
+                time.sleep(2.5)
+                cleanup()
+                remove_panel()
+                return
+        if st["cancel"]:
+            cleanup()
+            remove_panel()
+            return
+        st["pct"] = 1.0
+        st["label"] = f"Готово! Файлы в {target}"
+        st["speed"] = st["eta"] = ""
+        refresh()
+        time.sleep(4)
+        remove_panel()
+        try:
+            os.startfile(target)
+        except Exception:
+            pass
+
+    page.overlay.append(panel)
+    try:
+        page.update()
+    except Exception:
+        pass
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def install_game_flow(game_name, appid):
+    """Диалог выбора диска, затем установка с прогрессом."""
+    page = PAGE_HOLDER.get("page")
+    if page is None:
+        webbrowser.open(f"steam://install/{appid}")
+        return
+    drives = list_windows_drives()
+    if not drives:
+        webbrowser.open(f"steam://install/{appid}")
+        return
+    holder = {"dlg": None}
+
+    def pick(drive):
+        close_dialog(holder["dlg"])
+        _install_start(page, game_name, appid, drive)
+
+    buttons = [ft.ElevatedButton(
+        f"{d['path']}   —   " +
+        (_fmt_size(d['free']) if d.get('free')
+         else "свободное место неизвестно"),
+        width=340, on_click=lambda e, dd=d: pick(dd))
+        for d in drives]
+    holder["dlg"] = ft.AlertDialog(
+        modal=True,
+        title=ft.Text(f"Куда установить «{game_name}»?",
+                      weight=ft.FontWeight.BOLD, size=16),
+        content=ft.Container(width=380,
+                             content=ft.Column(buttons, spacing=8, tight=True)),
+        actions=[ft.TextButton("Отмена",
+                               on_click=lambda e: close_dialog(holder["dlg"]))],
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
+    open_dialog(page, holder["dlg"])
+
+
 def action_button(g, big=False):
     if g["installed"]:
         return ft.ElevatedButton(
@@ -1410,7 +2138,7 @@ def action_button(g, big=False):
         height=40 if big else 28,
         bgcolor=PAL["accent_dim"],
         color=ft.Colors.WHITE,
-        on_click=lambda e, a=g["appid"]: webbrowser.open(f"steam://install/{a}"),
+        on_click=lambda e, a=g["appid"], n=g.get("name", "игра"): install_game_flow(n, a),
     )
 
 
@@ -2245,14 +2973,14 @@ def build_settings_view(page, current_theme, on_pick):
         data = load_settings()
         data["fullscreen"] = on
         save_settings(data)
-        try:
-            page.window.full_screen = on
-            page.window.update()
-        except Exception:
+        def _flip():
             try:
-                page.update()
-            except Exception:
-                pass
+                page.window.full_screen = on
+                page.update()   # свойства окна применяются через page
+            except Exception as ex:
+                print("Полный экран:", ex)
+
+        page.run_thread(_flip)  # вне потока интерфейса — окно не виснет
 
     fullscreen_card = ft.Container(
         content=ft.Row(
@@ -2275,11 +3003,77 @@ def build_settings_view(page, current_theme, on_pick):
         bgcolor=PAL["card"], padding=14, border_radius=14,
     )
 
+    def toggle_festive(e):
+        d = load_settings()
+        d["festive"] = bool(e.control.value)
+        save_settings(d)
+
+    festive_card = ft.Container(
+        content=ft.Row(
+            [
+                ft.Column(
+                    [
+                        ft.Text("Новогодний режим", size=16,
+                                weight=ft.FontWeight.BOLD, color=PAL["text"]),
+                        ft.Text("Гирлянда, снегопад и 🎅 у заголовка. "
+                                "С 1 декабря до 14 января включается сам",
+                                size=12, color=PAL["text_sec"]),
+                    ],
+                    spacing=2,
+                ),
+                ft.Container(expand=True),
+                ft.Switch(value=festive_active(), on_change=toggle_festive,
+                          active_color=PAL["accent"]),
+            ],
+        ),
+        bgcolor=PAL["card"], padding=14, border_radius=14,
+    )
+
+    # --- карточка «Связи»: Telegram-канал и поддержка ---
+    def _contact_row(bg, icon, label, url):
+        inner = [ft.Container(
+            content=ft.Icon(icon, size=15, color=ft.Colors.WHITE),
+            bgcolor=bg, width=28, height=28, border_radius=14,
+            alignment=ft.alignment.center,
+        )] if icon is not None else [
+            ft.Container(
+                content=ft.Text("G", size=15, weight=ft.FontWeight.BOLD,
+                                color="#4285F4"),
+                bgcolor="#FFFFFF", width=28, height=28, border_radius=14,
+                alignment=ft.alignment.center,
+            )]
+        inner.append(ft.Text(label, size=13, color=PAL["text"]))
+        return ft.Container(
+            content=ft.Row(inner, spacing=10),
+            on_click=lambda e, u=url: webbrowser.open(u),
+            ink=True, border_radius=10,
+            padding=2,
+        )
+
+    contacts_card = ft.Container(
+        content=ft.Column(
+            [
+                ft.Text("Связи", size=16, weight=ft.FontWeight.BOLD,
+                        color=PAL["text"]),
+                _contact_row("#229ED9", ft.Icons.SEND,
+                             "ContRolleR — Telegram-канал",
+                             "https://t.me/ContRolleR_Company"),
+                _contact_row("#FFFFFF", None,
+                             "Написать в поддержку: controllercomany@gmail.com",
+                             "mailto:controllercomany@gmail.com"),
+            ],
+            spacing=10,
+        ),
+        bgcolor=PAL["card"], padding=14, border_radius=14,
+    )
+
     theme_col = ft.Column(
         [
             ft.Text("Тема оформления — применяется сразу и сохраняется",
                     size=13, color=PAL["text_sec"]),
             fullscreen_card,
+            festive_card,
+            contacts_card,
         ]
         + [theme_card(k) for k in PALETTES],
         spacing=12,
@@ -2915,6 +3709,7 @@ def build_friends_view_inner(page):
 
 
     def open_chat(fid):
+        OPEN_CHAT_STATE["fid"] = fid
         try:
             _open_chat_inner(fid)
         except Exception as ex:
@@ -3038,8 +3833,21 @@ def build_friends_view_inner(page):
                 text = text.replace("\x00" + str(i) + "\x00", tok)
             return text
 
-        list_col = ft.Column([], spacing=8, scroll=ft.ScrollMode.AUTO,
-                             height=380, width=560)
+        stick = {"on": True}   # «приклеен к низу», пока читаем последние
+
+        def _chat_scroll(e):
+            try:
+                stick["on"] = (e.max_scroll_extent - e.scroll_offset) < 60
+            except Exception:
+                stick["on"] = True
+
+        try:
+            list_col = ft.ListView([], spacing=8, height=380, width=560,
+                                   on_scroll=_chat_scroll, auto_scroll=True)
+        except TypeError:
+            # очень старая версия flet без auto_scroll — без него
+            list_col = ft.ListView([], spacing=8, height=380, width=560,
+                                   on_scroll=_chat_scroll)
         try:
             msg_field = ft.TextField(hint_text=T("chat_hint"),
                                      width=560, multiline=True, min_lines=1,
@@ -3103,7 +3911,7 @@ def build_friends_view_inner(page):
                             ft.Image(src_base64=pix(m["img"]), width=220,
                                      height=150, fit="cover",
                                      border_radius=12), padding=2),
-                        on_click=lambda e, b=m["img"]: open_full(b))
+                        on_tap=lambda e, b=m["img"]: open_full(b))
                     if mine:
                         bubbles.append(ft.Row([
                             ft.Text(ts, size=9, color=PAL["text_sec"]), imgw],
@@ -3171,6 +3979,30 @@ def build_friends_view_inner(page):
                         ft.Text(ts, size=9, color=PAL["text_sec"]),
                     ], alignment=ft.MainAxisAlignment.START))
             list_col.controls = bubbles
+            try:
+                list_col.update()
+            except Exception:
+                pass
+
+            def _to_bottom():
+                try:
+                    list_col.scroll_to(offset=-1, duration=250,
+                                       curve=ft.AnimationCurve.EASE_OUT)
+                except Exception:
+                    pass
+            if stick["on"]:
+                _to_bottom()
+
+                # страховка: повторный докрут, когда раскладка новых
+                # сообщений точно посчитана окном
+                def _late():
+                    try:
+                        time.sleep(0.15)
+                        if stick["on"]:
+                            _to_bottom()
+                    except Exception:
+                        pass
+                threading.Thread(target=_late, daemon=True).start()
 
         def add_token(tok):
             msg_field.value = (msg_field.value or "") + tok
@@ -3201,7 +4033,11 @@ def build_friends_view_inner(page):
                     msg_field.value = ""
                     render()
                     try:
-                        page.update()
+                        list_col.update()
+                    except Exception:
+                        pass
+                    try:
+                        msg_field.update()
                     except Exception:
                         pass
                     print(f"ChatGuard: заблокирована ссылка ({why}): {url}")
@@ -3222,7 +4058,11 @@ def build_friends_view_inner(page):
             msg_field.value = ""
             render()
             try:
-                page.update()
+                list_col.update()
+            except Exception:
+                pass
+            try:
+                msg_field.update()
             except Exception:
                 pass
 
@@ -3236,9 +4076,14 @@ def build_friends_view_inner(page):
                                "orig": orig if CURRENT_LANG != "ru" else "",
                                "t": time.time()})
                     save_chat(h2)
+                    play_notify("msg")
                     render()
+                    try:
+                        show_message_popup(fid, translate_text(orig))
+                    except Exception:
+                        pass
                 try:
-                    page.update()
+                    list_col.update()
                 except Exception:
                     pass
 
@@ -3253,11 +4098,6 @@ def build_friends_view_inner(page):
             [ft.Container(width=10, height=10, border_radius=5, bgcolor=color),
              ft.Text(T(key), size=12, color=PAL["text_sec"])],
             spacing=6)
-        picker = ft.FilePicker(on_result=pick_done)
-        try:
-            page.overlay.append(picker)
-        except Exception:
-            pass
 
         def send_image(e):
             try:
@@ -3284,11 +4124,21 @@ def build_friends_view_inner(page):
                 save_chat(h)
                 render()
                 try:
-                    page.update()
+                    list_col.update()
                 except Exception:
                     pass
             except Exception as ex:
                 print("Картинка: ошибка загрузки:", ex)
+
+        picker = ft.FilePicker(on_result=pick_done)
+        try:
+            page.overlay.append(picker)
+        except Exception:
+            pass
+
+        def _chat_close(e=None):
+            OPEN_CHAT_STATE["fid"] = None
+            close_dialog(dlg)
 
         emoji_row = ft.Row(
             [ft.TextButton(ch, on_click=lambda e, t=tok: add_token(t))
@@ -3309,7 +4159,7 @@ def build_friends_view_inner(page):
                 ([footer] if footer else []),
                 spacing=8, tight=True),
             actions=[ft.TextButton(T("chat_close"),
-                                   on_click=lambda e: close_dialog(dlg))],
+                                   on_click=_chat_close)],
         )
         open_dialog(page, dlg)
 
@@ -3387,7 +4237,9 @@ def build_friends_view_inner(page):
             ft.Row([add_field,
                     ft.ElevatedButton(T("add_btn"), bgcolor=PAL["accent"],
                                       color=ft.Colors.WHITE,
-                                      on_click=add_friend)],
+                                      on_click=add_friend),
+                           _info_btn("friends_info_title",
+                                     "friends_info_body")],
                    spacing=10),
             status,
             ft.Text("Друзья и приглашения", size=16,
@@ -3399,6 +4251,13 @@ def build_friends_view_inner(page):
         ]
 
     def refresh(e=None):
+        d_now = data()
+        inc = set(d_now.get("incoming", []))
+        if getattr(refresh, "_seen", None) is not None:
+            new = inc - refresh._seen
+            if new:
+                play_notify("friend")
+        refresh._seen = inc
         box.controls = build()
         try:
             box.update()
@@ -3406,6 +4265,21 @@ def build_friends_view_inner(page):
             pass
 
     refresh()
+
+    # автооткрытие чата по клику на угловое уведомление
+    if PENDING_CHAT_OPEN.get("fid"):
+        _fid_pending = PENDING_CHAT_OPEN["fid"]
+        PENDING_CHAT_OPEN["fid"] = None
+
+        def _open_pending(fid=_fid_pending):
+            time.sleep(0.4)
+            try:
+                open_chat(fid)
+            except Exception:
+                pass
+
+        threading.Thread(target=_open_pending, daemon=True).start()
+
     return box
 
 
@@ -4300,7 +5174,9 @@ def build_account_view(page):
                         [name_field,
                          ft.ElevatedButton("Создать", bgcolor=PAL["accent_dim"],
                                            color=ft.Colors.WHITE,
-                                           on_click=create_profile)],
+                                           on_click=create_profile),
+                         _info_btn("create_info_title",
+                                   "create_info_body")],
                         alignment=ft.MainAxisAlignment.CENTER, spacing=10,
                     ),
                     status,
@@ -4352,6 +5228,8 @@ def build_account_view(page):
                                           color=ft.Colors.WHITE,
                                           on_click=pick_avatar),
                         ft.OutlinedButton("Убрать аватар", on_click=drop_avatar),
+                        _info_btn("profile_info_title",
+                                  "profile_info_body"),
                     ],
                     alignment=ft.MainAxisAlignment.CENTER, spacing=10,
                 ),
@@ -4729,6 +5607,7 @@ def setup_close_guard(page: ft.Page):
 # ================= 9. ГЛАВНОЕ ОКНО =================
 
 def main(page: ft.Page):
+    PAGE_HOLDER["page"] = page   # для установщика: диалоги и панель прогресса
     # иконка окна приложения (настоящий ICO, собранный из icon.png;
     # при сборке добавляется внутрь exe флагом --add-data)
     page.window.icon = resource_path("icon_real.ico")
@@ -4756,27 +5635,84 @@ def main(page: ft.Page):
     splash_bar = ft.ProgressBar(width=280, color=ft.Colors.WHITE, value=0,
                                 bgcolor=ft.Colors.with_opacity(0.15, ft.Colors.WHITE))
 
-    splash = ft.Container(
-        content=ft.Column(
-            [
-                ft.Image(src=resource_path("icon.png"), width=130, height=130,
-                         fit=ft.ImageFit.CONTAIN),
-                ft.Text("ContRolleR", size=34, weight=ft.FontWeight.BOLD,
-                        color=ft.Colors.WHITE),
-                ft.ProgressRing(width=40, height=40, stroke_width=4,
-                                color=ft.Colors.WHITE),
-                ft.Container(height=4),
-                splash_text,
-                ft.Container(height=2),
-                splash_bar,
-                ft.Text("F4 — быстрая загрузка", size=11,
-                        color=ft.Colors.with_opacity(0.35, ft.Colors.WHITE)),
-            ],
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=14,
+    # --- логотип: из icon_real.ico (разбирается прямо в коде) ---
+    icon_b64 = ico_png_b64()
+    if icon_b64:
+        splash_icon = ft.Image(
+            src_base64=icon_b64,
+            width=170, height=170, fit=ft.ImageFit.CONTAIN, border_radius=26,
+            animate_scale=ft.Animation(450, ft.AnimationCurve.EASE_IN_OUT),
+        )
+    else:
+        splash_icon = ft.Icon(ft.Icons.SPORTS_ESPORTS, size=130,
+                              color="#B39DFF")
+
+    icon_glow = ft.Container(
+        content=splash_icon,
+        border_radius=26,
+        shadow=ft.BoxShadow(
+            blur_radius=46, spread_radius=2,
+            color=ft.Colors.with_opacity(0.45, "#7C4DFF"),
+            offset=(0, 0),
         ),
-        alignment=ft.alignment.center,
-        bgcolor="#0A0A0E",
+    )
+
+    # мягкие цветовые пятна — красочно, но не ярко
+    glow_blobs = [
+        ft.Container(
+            left=-140, top=-120, width=440, height=440, border_radius=220,
+            gradient=ft.RadialGradient(colors=[
+                ft.Colors.with_opacity(0.20, "#8B5CF6"),
+                ft.Colors.with_opacity(0.0, "#8B5CF6")]),
+        ),
+        ft.Container(
+            right=-160, top=90, width=480, height=480, border_radius=240,
+            gradient=ft.RadialGradient(colors=[
+                ft.Colors.with_opacity(0.16, "#3B82F6"),
+                ft.Colors.with_opacity(0.0, "#3B82F6")]),
+        ),
+        ft.Container(
+            left=180, bottom=-140, width=520, height=520, border_radius=260,
+            gradient=ft.RadialGradient(colors=[
+                ft.Colors.with_opacity(0.13, "#E040FB"),
+                ft.Colors.with_opacity(0.0, "#E040FB")]),
+        ),
+    ]
+
+    splash = ft.Container(
+        content=ft.Stack(
+            [ft.Container(
+                expand=True,
+                gradient=ft.LinearGradient(
+                    begin=ft.alignment.top_left,
+                    end=ft.alignment.bottom_right,
+                    colors=["#150A26", "#2A1450", "#0B0512"],
+                ))]
+            + glow_blobs
+            + [ft.Container(
+                content=ft.Column(
+                    [
+                        icon_glow,
+                        ft.Container(height=6),
+                        ft.Text("ContRolleR", size=34, weight=ft.FontWeight.BOLD,
+                                color=ft.Colors.WHITE),
+                        ft.ProgressRing(width=40, height=40, stroke_width=4,
+                                        color="#B39DFF"),
+                        ft.Container(height=4),
+                        splash_text,
+                        ft.Container(height=2),
+                        splash_bar,
+                        ft.Text("F4 — быстрая загрузка", size=11,
+                                color=ft.Colors.with_opacity(0.35, ft.Colors.WHITE)),
+                    ],
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=14,
+                ),
+                alignment=ft.alignment.center,
+                expand=True,
+             )],
+            expand=True,
+        ),
         expand=True,
         opacity=1.0,
         animate_opacity=ft.Animation(int(SPLASH_FADE_SEC * 1000),
@@ -4818,6 +5754,21 @@ def main(page: ft.Page):
 
     page.run_thread(splash_run)
 
+    def splash_pulse():
+        # иконка «дышит» на загрузке: мягкое покачивание масштаба
+        while splash in page.overlay:
+            for target in (1.07, 1.0):
+                if splash not in page.overlay:
+                    return
+                splash_icon.scale = target
+                try:
+                    splash_icon.update()
+                except Exception:
+                    pass
+                time.sleep(0.45)
+
+    page.run_thread(splash_pulse)
+
     settings = load_settings()
     theme = settings.get("theme", "rgb")
     apply_theme(theme)
@@ -4854,7 +5805,7 @@ def main(page: ft.Page):
 
     steam_root = build_steam_view(page, set_status)
 
-    # --- поток анимации фона: шлём новый градиент раз в ~3 секунды,
+    # --- поток анимации фона: шлём новый градиент раз в ~8 секунд,
     # а движок окна сам плавно перетекает между ними на 60 fps ---
     def gradient_loop():
         while True:
@@ -4870,7 +5821,7 @@ def main(page: ft.Page):
                 main_container.update()
             except Exception:
                 pass
-            time.sleep(2.8)
+            time.sleep(8.0)
 
     threading.Thread(target=gradient_loop, daemon=True).start()
 
@@ -5007,15 +5958,25 @@ def main(page: ft.Page):
 
         page.run_thread(do_swap)
 
+    TAB_HOOK["switch"] = switch
+
     # --- сборка окна ---
-    main_container.content = ft.Row(
+    festive_on = festive_active()
+    window_row = ft.Row(
         [
             sidebar,
             ft.Column(
                 [
+                    build_garland(),
                     ft.Container(
-                        content=ft.Row([header_title, ft.Container(expand=True), status_text]),
-                        padding=ft.padding.only(left=20, right=20, top=8, bottom=8),
+                        content=ft.Row(
+                            [(ft.Text("🎅", size=18) if festive_on
+                              else ft.Container(width=0, height=0)),
+                             header_title,
+                             ft.Container(expand=True),
+                             status_text]),
+                        padding=ft.padding.only(left=20, right=20,
+                                               top=4, bottom=8),
                     ),
                     content_area,
                 ],
@@ -5026,6 +5987,12 @@ def main(page: ft.Page):
         spacing=0,
         expand=True,
     )
+    snow_layer = build_snow_overlay() if festive_on else None
+    if snow_layer is not None:
+        main_container.content = ft.Stack([window_row, snow_layer],
+                                          expand=True)
+    else:
+        main_container.content = window_row
 
     def on_key(e: ft.KeyboardEvent):
         if e.key == "F4":
@@ -5039,14 +6006,15 @@ def main(page: ft.Page):
             data = load_settings()
             data["fullscreen"] = not now
             save_settings(data)
-            try:
-                page.window.full_screen = not now
-                page.window.update()
-            except Exception:
+            def _flip():
                 try:
-                    page.update()
-                except Exception:
-                    pass
+                    page.window.full_screen = not now
+                    page.update()   # свойства окна применяются через page
+                except Exception as ex:
+                    print("Полный экран:", ex)
+
+            page.run_thread(_flip)  # вне потока интерфейса — окно не виснет
+            return
 
     page.on_keyboard_event = on_key
 
