@@ -22,7 +22,7 @@ TIMEOUT_SEC = 12
 NOTES_FILE = "update_notes.json"
 
 # владелец/репозиторий GitHub или ссылка на публичную папку Яндекс Диска
-UPDATE_PUBLIC = "controller-company/ContRolleR"
+UPDATE_PUBLIC = "ContRolleR-Company/ContRolleR-online"
 
 APP_EXE_NAME = "ContRolleR.exe"
 
@@ -129,7 +129,11 @@ def check_update(public_url, current_version):
         try:
             manifest = json.loads(_fetch(_repo_url(public_url, "version.json")).decode("utf-8"))
         except Exception:
-            manifest = _gh_release_manifest(public_url)
+            try:
+                manifest = _gh_release_manifest(public_url)
+            except Exception:
+                # нет ни version.json, ни релизов — актуальная версия
+                return None
         if version_tuple(manifest.get("version", "")) <= version_tuple(current_version):
             return None
         return manifest

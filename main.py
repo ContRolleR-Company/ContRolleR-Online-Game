@@ -38,6 +38,7 @@ import http.server
 import winreg
 import weather  # модуль вкладки «Погода» (файл weather.py рядом)
 import extras   # модуль вкладки «Бонус»: ачивки, геймпад, совпадения
+import levels   # система уровней: XP за пребывание, эмблемы, карточка профиля
 import updater
 def resource_path(name):
     """Путь к файлу ресурса: работает и при запуске из Python,
@@ -555,7 +556,7 @@ UI = {
     'friends_info_title': {"ru": "Друзья и статусы"},
     'friends_info_body': {"ru": "Как это работает:\nТвой ID — вечный (12 знаков). Скопируй его и передай другу, а его ID введи в поле выше. Входящую заявку можно принять или отклонить, друга — удалить. Если у нового ID тот же SteamID, что у кого-то из друзей, заявка отклоняется — защита от двойников.\n\nЧто МОЖНО в чате:\nТекст: Enter — отправить, Shift+Enter — новая строка. Пять личных эмодзи: [:Snowie:], [:NewyearTree:], [:Scarf:], [:Deer:], [:Klaus:]. Картинки до 4 МБ (PNG, JPG, JPEG, GIF, WebP, BMP) — клик по картинке открывает её в полном размере. Сообщения на другом языке переводятся автоматически.\n\nЧто НЕЛЬЗЯ:\nСсылки на подозрительные домены, IP-адреса вместо сайта и фишинг — ChatGuard их не пропустит, в чате появится системное сообщение. Сторонние эмодзи (Win+.) не поддерживаются. Картинки тяжелее 4 МБ не отправятся. Сейчас сообщения хранятся только у тебя — доставка между компьютерами появится вместе с сервером друзей.\n\nСтатусы в сети (цветная точка у аватара):\n\U0001F7E2 В сети\n\U0001F534 Не был(а) в сети 5 минут — 6 часов\n\U0001F7E3 Не был(а) в сети 6 — 24 часа\n\U0001F7E1 Не был(а) в сети 1 — 5 дней\n\u26AA Не был(а) в сети больше 5 дней"},
     'profile_info_title': {"ru": "Об аватаре и профиле"},
-    'profile_info_body': {"ru": "Что МОЖНО:\nСоздать профиль без входа (имя задаётся один раз) или войти через Яндекс / Google — имя и аватар подтянутся из аккаунта. Сменить или убрать аватар: до 5 МБ, форматы PNG, JPG, WebP. Картинка проверяется на правила содержания — при нарушении появится сообщение «Упс..вы нарушаете правила, смените аватар!».\n\nЕщё можно: сохранить прогресс в облако (библиотека, часы, тема — откроются на другом компьютере), экспортировать профиль в файл profile_backup.json и импортировать его обратно, выйти из профиля.\n\nЧто НЕЛЬЗЯ:\nИмя после создания не редактируется — при входе через сервис оно возьмётся из аккаунта сервиса. Перенести прогресс без облака или экспортированного файла нельзя. Кнопка «Выйти» удаляет локальный профиль, но копия в облаке остаётся."},
+    'profile_info_body': {"ru": "Что МОЖНО:\nСоздать профиль без входа (имя задаётся один раз) или войти через Яндекс / Google — имя и аватар подтянутся из аккаунта. Сменить или убрать аватар: до 5 МБ, форматы PNG, JPG, WebP. Картинка проверяется на правила содержания — при нарушении появится сообщение «Упс..вы нарушаете правила, смените аватар!».\n\nЕщё можно: сохранить прогресс в облако (библиотека, часы, тема — откроются на другом компьютере), экспортировать профиль в файл profile_backup.json и импортировать его обратно, выйти из профиля.\n\nЧто НЕЛЬЗЯ:\nИмя можно сменить кнопкой «Сменить ник» — смена сохраняется и не перезаписывается при повторном входе через сервис. Перенести прогресс без облака или экспортированного файла нельзя. Кнопка «Выйти» удаляет локальный профиль, но копия в облаке остаётся."},
     'create_info_title': {"ru": "О создании профиля"},
     'create_info_body': {"ru": "Профиль работает без входа в аккаунт: придумайте имя и нажмите «Создать». Позже можно сменить аватар, сохранить прогресс в облако, экспортировать или импортировать профиль и выйти из него."},
     'sidebar_steam': {
@@ -2438,7 +2439,7 @@ def build_steam_library(page, set_status, saved=None):
         """«Повторить»: сначала быстрая проверка сети Valve напрямую
         (3-5 секунд), затем вердикт и, если сеть жива, новая загрузка."""
         def work():
-            retry_status["text"] = "Проверяю локальную работу сети Valve"
+            retry_status["text"] = "Проверяю связь с Valve…"
             try:
                 render()
             except Exception:
@@ -2472,6 +2473,10 @@ def build_steam_library(page, set_status, saved=None):
     def render():
         try:
             render_inner()
+            try:
+                content.update()
+            except Exception:
+                pass
         except Exception as ex:
             content.content = ft.Column(
                 [ft.Icon(ft.Icons.ERROR_OUTLINE, size=48, color="#FF7B7B"),
@@ -3382,6 +3387,9 @@ def my_friends_id():
     # персональный ID закреплён за аккаунтом владельца
     if OWNER_STEAMID and _my_steamid() == OWNER_STEAMID:
         return PERSONAL_FRIEND_ID
+    grant = GRANT_IDS.get(_my_steamid())
+    if grant and grant.get("friend_id"):
+        return grant["friend_id"]   # вечный код из гранта
     try:
         with open(FRIENDS_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -3436,6 +3444,99 @@ def friend_title(fid):
     return p["name"] if p and p.get("name") else fid
 
 
+# ==== КАРТОЧКА ПРОФИЛЯ (уровень, эмблема, статистика) ====
+# Показывается: клик по эмблеме в шапке — свой профиль, клик по
+# кнопке-человечку у друга — его профиль. Для друзей, пока данные
+# приходят только через сервер, честные прочерки.
+
+def show_profile_card(page, fid=None):
+    """Диалог профиля: ник, аватар, дата присоединения, игры, часы,
+    друзья и эмблема уровня. fid=None — свой профиль."""
+    own = fid is None
+    if own:
+        acc = load_settings().get("account") or {}
+        name = acc.get("name") or "Без имени"
+        created = acc.get("created") or "—"
+        prov = (load_settings().get("provider")
+                or acc.get("provider") or "локально")
+        games, hours = _cache_stats()
+        try:
+            with open(FRIENDS_FILE, "r", encoding="utf-8") as f:
+                nfriends = len(json.load(f).get("friends", []))
+        except Exception:
+            nfriends = 0
+        xp = levels.load_levels()["xp"]
+        lvl = levels.level_of(xp)
+        avatar = friend_avatar_widget("__me__", radius=36)
+        if os.path.exists(AVATAR_FILE):
+            try:
+                with open(AVATAR_FILE, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                avatar = ft.Container(
+                    width=72, height=72, border_radius=36,
+                    content=ft.Image(src_base64=b64, width=72, height=72,
+                                     fit=ft.ImageFit.COVER, border_radius=36))
+            except Exception:
+                pass
+        rows = [
+            ("Присоединился", created),
+            ("Аккаунт", prov),
+            ("Игр в библиотеке", str(games)),
+            ("Часов наиграно", str(round(hours, 1))),
+            ("Друзей", str(nfriends)),
+        ]
+    else:
+        p = friend_profile(fid) or {}
+        name = friend_title(fid)
+        created = p.get("joined") or "—"
+        games = hours = None
+        xp = p.get("xp")
+        lvl = p.get("level") if p.get("level") is not None else None
+        avatar = friend_avatar_widget(fid, radius=36)
+        rows = [
+            ("Присоединился", created),
+            ("Аккаунт", "—"),
+            ("Игр в библиотеке", str(games) if games is not None else "—"),
+            ("Часов наиграно", str(hours) if hours is not None else "—"),
+            ("Друзей", "—"),
+        ]
+
+    if xp is not None and lvl is not None:
+        level_line = ft.Text(levels.profile_lines(xp), size=13,
+                             color=PAL["text_sec"])
+        emblem = levels.badge(lvl, xp=xp, radius=30)
+    else:
+        level_line = ft.Text("Уровень: — (данные появятся вместе с сетью)",
+                             size=13, color=PAL["text_sec"])
+        emblem = ft.Container(width=66, height=66, border_radius=33,
+                              bgcolor=ft.Colors.with_opacity(0.25, "#1A1A2E"),
+                              alignment=ft.alignment.center,
+                              content=ft.Text("?", size=26,
+                                              color=PAL["text_sec"]))
+
+    stat_col = ft.Column(
+        [ft.Row([ft.Text(k + ":", size=13, color=PAL["text_sec"]),
+                 ft.Text(v, size=13, color=PAL["text"])], spacing=8)
+         for k, v in rows],
+        spacing=6)
+
+    dlg = ft.AlertDialog(
+        modal=True,
+        title=ft.Text(name, size=20, weight=ft.FontWeight.BOLD,
+                      color=PAL["text"]),
+        content=ft.Container(width=340, content=ft.Column(
+            [ft.Row([avatar, emblem],
+                    spacing=16, alignment=ft.MainAxisAlignment.CENTER),
+             level_line,
+             ft.Container(height=4),
+             stat_col],
+            spacing=10, tight=True)),
+        actions=[ft.TextButton("Закрыть",
+                               on_click=lambda e: close_dialog(dlg))],
+    )
+    open_dialog(page, dlg)
+
+
 
 # ================= 7.48. ДРУЗЬЯ: БОТ, СТАТУСЫ, ЧАТ, BASEFRIEND =================
 
@@ -3454,6 +3555,33 @@ OWNER_STEAMID = _owner_config().get("steamid", "")
 PERSONAL_FRIEND_ID = _owner_config().get("friend_id", "")
 BASEFRIEND_PUBLIC_URL = _owner_config().get("basefriend_url", "")
 BOT_STEAMID = "76561199000000001"
+
+# ==== ГРАНТЫ: вечные коды друзей и уровни по SteamID ====
+# Выдаются при старте, если SteamID текущего ПК совпал. Код друга
+# закреплён навсегда (не зависит от friends.json), XP — не ниже гранта.
+GRANT_IDS = {
+    "76561199228274946": {
+        "friend_id": "000AA00AA00A",   # вечный код друга
+        "xp": 100000,                  # уровень 50 · Легенда
+    },
+}
+GRANTED_FRIEND_IDS = {g.get("friend_id") for g in GRANT_IDS.values()
+                      if g.get("friend_id")}
+FRIEND_ID_EXCEPTIONS = {PERSONAL_FRIEND_ID} | GRANTED_FRIEND_IDS
+FRIEND_ID_EXCEPTIONS.discard("")
+
+
+def apply_level_grants():
+    try:
+        g = GRANT_IDS.get(_my_steamid())
+        if g and g.get("xp"):
+            levels.ensure_xp(int(g["xp"]))
+            print("Грант: уровень выдан по SteamID "
+                  f"({levels.profile_lines(levels.load_levels()['xp'])})")
+    except Exception as ex:
+        print("Гранты уровня:", ex)
+
+
 BOT_AVATAR_B64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAACuklEQVR4nO1ay1LbMBQVTT6hJQkEyqKfwSK0nRZY8AglSwJb+J2U6TJ00zdT2g6v4TEMfAYUAiE8+gmN3S48zRhbku+9kiU79IyXPrrn3CvJkqyeh8MTLM14YFuAKv4bsI2s9haH62vyF47mJzWG69EyiCNFi6BuRtUAWbofKjboBkTSI9WQiVxQDHAVEMJraQdtIBBVy4hUaRNnwB9J72RCbhxqII7Ea4kC+pCZUR9uGTLFRVcg1m6jHhSxlDCmHhUrwkAnEybVByLKO5LMgJavrBZIlAgNWOn6AfjjijxEjwFb6oHR+QYsdv0w5IMh9RsajoFEpd+DpAhdV4HkTJ0iBBQKKyDqP8eHa96z++5NJpMJv7BQmfBe0EWU66F3ocfFwtSLkkkiF0QDx2cXjLGlaoWbyziIItwxAJ9/Vjf2Wje/Bvvz0y9LqHhkIhPMRcQK/G63l99+Yvhckoki0MfA5/Wd5vXtQF++PDpihsgF3UC77SyvfGT4XJKJXCh9yL5s7DWvboqFXHnsqRliGEoGHMd57eVybjabReSSTAxDdSmxurl/fnldLOTKo7hckokBqBro5HKxWqEVAUsMQMNi7uvWfqN5Vcz3zow9M0P0Q4MBx3VrKx8YY4vYkUAl+qFnOf1t++D0otWf7301/twMsYM7BoAnGWE4rlur/8slZmpHEbkrHW0bmu87Bz/PL/tyj2bGcR2aTPSgzYDr/qnV3zPGngwNmCF6AJ0LAfFj9/Ck0SSIgBBFejiHuwnc1DOxqq7b1DOFuSg+SDpFN1aAJawI8jEZXQG7HiKjg86FbHmAHPHLKpCcaVSiJKILWRwMwM8RYhYy6QEeC/Sj29h/YkIsUAUI/59pIGTq3tyV4IZBRYqpzft3X0geHqLA/o0tiBoU7NyZ8yPFtxbDSOW9UYvo0g1NivAX/oigax2oClAAAAAASUVORK5CYII="
 BOT_REPLIES = [
     "Привет! Я тестовый бот NN.",
@@ -3682,7 +3810,7 @@ def build_friends_view_inner(page):
 
     def add_friend(e=None):
         fid = (add_field.value or "").strip().upper()
-        if len(fid) != 12 or (fid != PERSONAL_FRIEND_ID and
+        if len(fid) != 12 or (fid not in FRIEND_ID_EXCEPTIONS and
                               any(c not in FRIENDS_ID_CHARS for c in fid)):
             set_msg("ID должен быть ровно 12 знаков (буквы и цифры)")
             return
@@ -4270,6 +4398,10 @@ def build_friends_view_inner(page):
                      ft.IconButton(ft.Icons.CHAT, icon_color=PAL["accent"],
                                    tooltip=T("chat_btn_tt"),
                                    on_click=lambda e, f=fr: open_chat(f)),
+                     ft.IconButton(ft.Icons.PERSON, icon_color="#B98CFF",
+                                   tooltip="Профиль",
+                                   on_click=lambda e, f=fr:
+                                       show_profile_card(page, f)),
                      ft.IconButton(ft.Icons.CLOSE, icon_color="#FF7B7B",
                                    tooltip=T("remove_btn"),
                                    on_click=lambda e, f=fr: remove(f))],
@@ -5023,7 +5155,7 @@ def build_account_view(page):
             acc = load_settings().get("account") or {}
             if not acc.get("created"):
                 acc["created"] = time.strftime("%d.%m.%Y")
-            if pname:
+            if pname and not acc.get("custom_name"):
                 acc["name"] = pname
             acc["provider"] = provider
             acc["via_site"] = True
@@ -5255,6 +5387,28 @@ def build_account_view(page):
         games_n, hours_n = _cache_stats()
         theme_name = PALETTES.get(load_settings().get("theme", "dark"),
                                   PALETTES["dark"])["name"]
+        # --- смена ника (доступна всем) ---
+        nick_field = ft.TextField(
+            label="Новый ник", width=220,
+            border_color=ft.Colors.with_opacity(0.2, PAL["text"]),
+            color=PAL["text"],
+        )
+
+        def change_name(e=None):
+            new = (nick_field.value or "").strip()
+            if not new:
+                set_msg("Введи новый ник")
+                return
+            if len(new) > 32:
+                set_msg("Ник слишком длинный — до 32 символов")
+                return
+            acc2 = load_settings().get("account") or {}
+            acc2["name"] = new
+            acc2["custom_name"] = True
+            save_account(acc2)
+            set_msg(cloud_sync(load_settings().get("provider", "Яндекс")))
+            redraw()
+
         return ft.Column(
             [
                 header,
@@ -5266,6 +5420,14 @@ def build_account_view(page):
                 ft.Text(f"Профиль с {acc.get('created', '—')}{via}",
                         size=12, color=PAL["text_sec"]),
                 ft.Container(height=6),
+                ft.Row(
+                    [nick_field,
+                     ft.ElevatedButton("Сменить ник",
+                                       bgcolor=PAL["accent_dim"],
+                                       color=ft.Colors.WHITE,
+                                       on_click=change_name)],
+                    alignment=ft.MainAxisAlignment.CENTER, spacing=10,
+                ),
                 ft.Container(
                     content=ft.Row(
                         [stat_box("Игр в библиотеке", str(games_n)),
@@ -5690,6 +5852,7 @@ def main(page: ft.Page):
 
     # --- облако: до всего остального пробуем восстановить профиль ---
     cloud_restore_on_start()
+    apply_level_grants()      # вечные коды и уровни по SteamID
     friends_bootstrap()
 
     # --- аватар Steam: подтягиваем фото профиля в фоне ---
@@ -5851,6 +6014,29 @@ def main(page: ft.Page):
     header_title = ft.Text("ContRolleR", size=18, weight=ft.FontWeight.BOLD,
                            color=PAL["text"])
 
+    # эмблема уровня в шапке: клик — карточка профиля.
+    # ВАЖНО: уровень считаем из XP, а не хардкодим нулём —
+    # иначе грант (уровень 50) показывался бы как "0".
+    _xp0 = levels.load_levels()["xp"]
+    level_badge = levels.badge(levels.level_of(_xp0), xp=_xp0, radius=26,
+                               on_click=lambda e: show_profile_card(page))
+
+    def refresh_level_badge():
+        try:
+            xp = levels.load_levels()["xp"]
+            lvl = levels.level_of(xp)
+            nb = levels.badge(lvl, xp=xp, radius=26,
+                              on_click=lambda e: show_profile_card(page))
+            level_badge.content = nb.content
+            level_badge.gradient = nb.gradient
+            level_badge.tooltip = nb.tooltip
+            try:
+                level_badge.update()
+            except Exception:
+                pass
+        except Exception as ex:
+            print("Эмблема уровня:", ex)
+
     def set_status(text):
         status_text.value = text
         try:
@@ -5890,6 +6076,42 @@ def main(page: ft.Page):
             time.sleep(8.0)
 
     threading.Thread(target=gradient_loop, daemon=True).start()
+
+    # --- поток опыта: каждые 5 минут пребывания +10 XP (Яндекс/Google) ---
+    def xp_loop():
+        while True:
+            time.sleep(levels.TICK_SECONDS)
+            try:
+                acc = load_settings().get("account") or {}
+                prov = (load_settings().get("provider")
+                        or acc.get("provider") or "")
+                if prov not in ("Яндекс", "Google"):
+                    continue
+                res = levels.add_xp(levels.XP_PER_TICK)
+                if res:
+                    refresh_level_badge()
+                    if res["level"] > res["prev_level"]:
+                        dlg = ft.AlertDialog(
+                            modal=True,
+                            title=ft.Text(f"Новый уровень: {res['level']}!",
+                                          size=20, weight=ft.FontWeight.BOLD,
+                                          color=PAL["text"]),
+                            content=ft.Column(
+                                [levels.badge(res["level"], xp=res["xp"],
+                                              radius=34),
+                                 ft.Text(levels.profile_lines(res["xp"]),
+                                         size=13, color=PAL["text_sec"])],
+                                spacing=10, horizontal_alignment=
+                                ft.CrossAxisAlignment.CENTER,
+                                tight=True),
+                            actions=[ft.TextButton(
+                                "Отлично!",
+                                on_click=lambda e: close_dialog(dlg))])
+                        open_dialog(page, dlg)
+            except Exception as ex:
+                print("XP-поток:", ex)
+
+    threading.Thread(target=xp_loop, daemon=True).start()
 
     def refresh_background():
         main_container.gradient = static_gradient()
@@ -6064,6 +6286,7 @@ def main(page: ft.Page):
                             [(ft.Text("🎅", size=18) if festive_on
                               else ft.Container(width=0, height=0)),
                              header_title,
+                             level_badge,
                              ft.Container(expand=True),
                              status_text]),
                         padding=ft.padding.only(left=20, right=20,
