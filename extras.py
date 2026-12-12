@@ -1,1199 +1,1143 @@
+# -*- coding: utf-8 -*-
 # =====================================================================
-#  ContRolleR — вкладка «Бонус» (extras.py)
+#  extras.py — вкладка «Бонус» для ContRolleR
 #
-#  Три фичи для нескольких пользователей:
-#    1. ДОСТИЖЕНИЯ      — ачивки за время в приложении, библиотеку,
-#                         друзей, геймпад и новогоднее настроение
-#    2. ТЕСТЕР ГЕЙМПАДА — живые оси, крестовина и кнопки (pygame или
-#                         системный DirectInput, без новых пакетов)
-#    3. «ЧТО СОВПАДАЕТ?»— пересечение твоей библиотеки с библиотекой
-#                         друга через Steam Web API (нужен твой ключ
-#                         со вкладки Steam apps и открытый профиль друга)
+#  Что здесь живёт:
+#    - Достижения (открываются по реальным данным приложения)
+#    - Тестер геймпада (winmm, без сторонних пакетов; pygame — как бонус)
+#    - «Что совпадает?» (общие игры с другом через Steam Web API)
+#    - Стрик входов, автозапуск с Windows, вишлист, трекер сессий
 #
-#  Данные живут рядом с остальными: %APPDATA%\ContRolleR\extras_*.json
-#  Цвета и язык подхватываются у main.py — тема меняется вместе со всем
-#  приложением. Если main.py недоступен, модуль работает на запасных
-#  цветах и русском языке, ничего не роняя.
+#  Файл должен лежать рядом с main.py и weather.py.
+#  Все функции безопасны: при любой ошибке вкладка покажет карточку
+#  с текстом ошибки, а не рухнет молча.
 # =====================================================================
 
-import sys
 import os
+import sys
 import json
 import time
-import ctypes
-import ctypes.wintypes
 import threading
-import traceback
 import urllib.request
+import urllib.parse
 
-import flet as ft
+try:
+    import ctypes
+except Exception:
+    ctypes = None
 
+CHAT_MIN_INTERVAL = 2.0          # анти-спам чата: не чаще раза в 2 секунды
 
-# ---------- доступ к главному модулю: цвета, язык, файлы данных ----------
+# ------------------------- ЛОКАЛИЗАЦИЯ ------------------------------
 
-def _M():
-    """Главный модуль (main.py). Он импортирует нас, поэтому живёт в
-    sys.modules под именем "__main__" (python main.py) или "main"."""
-    for name in ("__main__", "main"):
-        m = sys.modules.get(name)
-        if m is not None and hasattr(m, "PALETTES"):
-            return m
-    return None
-
-
-def _data_dir():
-    m = _M()
-    if m is not None and hasattr(m, "_data_dir"):
-        try:
-            return m._data_dir()
-        except Exception:
-            pass
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    d = os.path.join(base, "ContRolleR")
-    try:
-        os.makedirs(d, exist_ok=True)
-    except Exception:
-        pass
-    return d
-
-
-ACH_FILE = os.path.join(_data_dir(), "extras_achievements.json")
-PAD_FILE = os.path.join(_data_dir(), "extras_gamepad.json")
-
-
-# ---------- язык: свои строки, фолбэк как у main ----------
-
-LANGS = ("ru", "uk", "en", "es", "pt", "de", "pl", "fr", "tr", "it")
-
-TR = {
-    "sidebar_extras": {
-        "ru": "Бонус", "uk": "Бонус", "en": "Extras", "es": "Extras",
-        "pt": "Extras", "de": "Extras", "pl": "Bonusy", "fr": "Bonus",
-        "tr": "Ekstralar", "it": "Extra",
+_STR = {
+    "ru": {
+        "tab_title": "Бонус",
+        "info_tip": "Что это за вкладка?",
+        "info_body": (
+            "«Бонус» — небольшая наградная станция ContRolleR.\n\n"
+            "• Достижения — открываются сами по твоим реальным данным: часы в приложении, "
+            "размер библиотеки, друзья, сообщения, стрик входов.\n"
+            "• Тестер геймпада — подключи геймпад и шевели стики: оси, крестовина и кнопки "
+            "реагируют вживую. Помогает проверить, что контроллер вообще жив и не залипает.\n"
+            "• «Что совпадает?» — вставь SteamID64 друга и увиди игры, которые есть у вас обоих, "
+            "чтобы решить, во что поиграть вместе.\n"
+            "• Вишлист — добавь игру, кнопка проверит скидку в Steam.\n"
+            "• Трекер сессий — нажми «Начал играть» перед игрой и «Закончил» после: увидишь, "
+            "сколько часов ушло на игру за неделю.\n"
+            "• Автозапуск и стрик включаются кнопками прямо здесь.\n\n"
+            "Данные хранятся локально в папке ContRolleR."
+        ),
+        "ach_title": "Достижения",
+        "unlocked": "Открыто",
+        "gp_title": "Тестер геймпада",
+        "gp_none": "Геймпад не найден — подключи контроллер и нажми «Обновить»",
+        "gp_refresh": "Обновить",
+        "gp_engine": "Движок",
+        "gp_axes": "Оси",
+        "gp_buttons": "Кнопки",
+        "match_title": "Что совпадает?",
+        "match_hint": "SteamID64 друга (17 цифр)",
+        "match_btn": "Сравнить",
+        "match_none": "Общих игр не нашлось (или профиль друга скрыт)",
+        "match_private": "Не получилось: у друга закрыты «Детали игры» в приватности Steam",
+        "match_nokey": "Нет ключа Steam Web API — укажи его на вкладке Steam apps",
+        "match_both": "Общие игры",
+        "match_only": "Есть у друга, нет у тебя",
+        "match_need": "Заполни оба поля",
+        "streak_title": "Стрик входов",
+        "streak_cur": "Сейчас подряд",
+        "streak_best": "Личный рекорд",
+        "auto_title": "Автозапуск с Windows",
+        "auto_on": "Приложение будет открываться вместе с Windows",
+        "wish_title": "Вишлист",
+        "wish_hint": "AppID или ссылка на страницу игры",
+        "wish_add": "Добавить",
+        "wish_check": "Проверить скидки",
+        "wish_disc": "Скидка",
+        "wish_nodisc": "Без скидки сейчас",
+        "wish_free": "Бесплатно / нет цены",
+        "sess_title": "Трекер сессий",
+        "sess_hint": "Название игры",
+        "sess_start": "Начал играть",
+        "sess_stop": "Закончил",
+        "sess_running": "Идёт сессия",
+        "sess_week": "За 7 дней",
+        "ok": "Понятно",
+        "close": "Закрыть",
     },
-    "tab_ach": {
-        "ru": "Достижения", "uk": "Досягнення", "en": "Achievements",
-        "es": "Logros", "pt": "Conquistas", "de": "Erfolge",
-        "pl": "Osiągnięcia", "fr": "Succès", "tr": "Başarımlar",
-        "it": "Obiettivi",
-    },
-    "tab_pad": {
-        "ru": "Геймпад", "uk": "Геймпад", "en": "Gamepad", "es": "Mando",
-        "pt": "Controle", "de": "Gamepad", "pl": "Pad", "fr": "Manette",
-        "tr": "Oyun kolu", "it": "Controller",
-    },
-    "tab_match": {
-        "ru": "Что совпадает?", "uk": "Що збігається?",
-        "en": "What matches?", "es": "¿Qué coincide?",
-        "pt": "O que coincide?", "de": "Was passt zusammen?",
-        "pl": "Co się zgrywa?", "fr": "Des jeux en commun ?",
-        "tr": "Neler ortak?", "it": "Cosa avete in comune?",
-    },
-    "ach_opened": {
-        "ru": "Открыто", "uk": "Відкрито", "en": "Unlocked",
-        "es": "Desbloqueados", "pt": "Desbloqueadas", "de": "Freigeschaltet",
-        "pl": "Odblokowane", "fr": "Débloqués", "tr": "Açıldı",
-        "it": "Sbloccati",
-    },
-    "ach_check": {
-        "ru": "Проверить заново", "uk": "Перевірити знову", "en": "Check again",
-        "es": "Comprobar de nuevo", "pt": "Verificar de novo",
-        "de": "Erneut prüfen", "pl": "Sprawdź ponownie", "fr": "Revérifier",
-        "tr": "Yeniden kontrol et", "it": "Ricontrolla",
-    },
-    "ach_done_on": {
-        "ru": "получено", "uk": "отримано", "en": "earned",
-        "es": "conseguido", "pt": "conquistado", "de": "verdient",
-        "pl": "zdobyto", "fr": "obtenu", "tr": "kazanıldı", "it": "ottenuto",
-    },
-    "ach_locked": {
-        "ru": "закрыто", "uk": "закрито", "en": "locked", "es": "bloqueado",
-        "pt": "trancado", "de": "gesperrt", "pl": "zablokowane",
-        "fr": "verrouillé", "tr": "kilitli", "it": "bloccato",
-    },
-    "pad_none": {
-        "ru": "Геймпад не найден. Подключи контроллер и нажми «Пересканировать». Если играешь с Xbox-джойстиком, а он не виден — он живёт в XInput: установи pygame (pip install pygame), и вкладка увидит и его.",
-        "uk": "Геймпад не знайдено. Підключи контролер і натисни «Пересканувати». Якщо граєш з Xbox-джойстиком, а він не видно — він живе в XInput: встанови pygame (pip install pygame), і вкладка побачить і його.",
-        "en": "No gamepad found. Connect a controller and press Rescan. If your Xbox controller stays invisible, it lives in XInput: install pygame (pip install pygame) and the tab will see it too.",
-        "es": "No se detectó ningún mando. Conecta un controlador y pulsa Rebuscar. Si tu mando de Xbox no aparece, vive en XInput: instala pygame (pip install pygame) y esta pestaña lo verá.",
-        "pt": "Nenhum controle encontrado. Conecte um gamepad e toque em Redigitalizar. Se o controle de Xbox não aparecer, ele vive no XInput: instale pygame (pip install pygame) e esta aba o verá.",
-        "de": "Kein Gamepad gefunden. Controller anschließen und Neu scannen drücken. Wenn dein Xbox-Controller unsichtbar bleibt, lebt er in XInput: Installiere pygame (pip install pygame), dann sieht der Reiter ihn auch.",
-        "pl": "Nie znaleziono pada. Podłącz kontroler i naciśnij Skanuj ponownie. Jeśli pada od Xboxa nie widać, żyje on w XInput: zainstaluj pygame (pip install pygame), a zakładka go zobaczy.",
-        "fr": "Aucune manette détectée. Branche une manette et appuie sur Rescanner. Si ta manette Xbox reste invisible, elle vit en XInput : installe pygame (pip install pygame) et cet onglet la verra.",
-        "tr": "Oyun kolu bulunamadı. Bir denetleyici bağla ve Yeniden tara'ya bas. Xbox kolu görünmüyorsa XInput'da yaşıyor: pygame kur (pip install pygame), bu sekme onu da görecek.",
-        "it": "Nessun controller trovato. Collega un gamepad e premi Ricarica. Se il controller Xbox resta invisibile, vive in XInput: installa pygame (pip install pygame) e questa scheda lo vedrà.",
-    },
-    "pad_rescan": {
-        "ru": "Пересканировать", "uk": "Пересканувати", "en": "Rescan",
-        "es": "Rebuscar", "pt": "Redigitalizar", "de": "Neu scannen",
-        "pl": "Skanuj ponownie", "fr": "Rescanner", "tr": "Yeniden tara",
-        "it": "Ricarica",
-    },
-    "pad_backend": {
-        "ru": "движок", "uk": "рушій", "en": "backend", "es": "motor",
-        "pt": "motor", "de": "Engine", "pl": "silnik", "fr": "moteur",
-        "tr": "motor", "it": "engine",
-    },
-    "pad_axes": {
-        "ru": "Оси", "uk": "Осі", "en": "Axes", "es": "Ejes", "pt": "Eixos",
-        "de": "Achsen", "pl": "Osie", "fr": "Axes", "tr": "Eksenler",
-        "it": "Assi",
-    },
-    "pad_buttons": {
-        "ru": "Кнопки", "uk": "Кнопки", "en": "Buttons", "es": "Botones",
-        "pt": "Botões", "de": "Knöpfe", "pl": "Przyciski", "fr": "Boutons",
-        "tr": "Düğmeler", "it": "Pulsanti",
-    },
-    "pad_pov": {
-        "ru": "Крестовина", "uk": "Крестовина", "en": "D-pad",
-        "es": "Cruzeta", "pt": "D-pad", "de": "Steuerkreuz", "pl": "D-pad",
-        "fr": "Croix", "tr": "D-pad", "it": "Croce",
-    },
-    "pad_neutral": {
-        "ru": "нейтраль", "uk": "нейтраль", "en": "neutral", "es": "neutro",
-        "pt": "neutro", "de": "neutral", "pl": "neutralny", "fr": "neutre",
-        "tr": "nötr", "it": "neutro",
-    },
-    "match_intro": {
-        "ru": "Выбери друга и узнай, какие игры у вас общие — и что можно подсмотреть у него в коллекции. Нужен твой ключ Steam на вкладке «Steam apps», а у друга — открытый профиль и публичные «Детали игры» в настройках Steam.",
-        "uk": "Вибери друга і дізнайся, які ігри у вас спільні — і що можна піддивитися в його колекції. Потрібен твій ключ Steam на вкладці «Steam apps», а в друга — відкритий профіль і публічні «Деталі гри» в налаштуваннях Steam.",
-        "en": "Pick a friend and see which games you share — and what you can peek at in their collection. Needs your Steam key on the Steam apps tab, plus an open profile and public Game details in your friend's Steam settings.",
-        "es": "Elige un amigo y descubre qué juegos tenéis en común — y qué puedes espiar en su colección. Necesita tu clave Steam en la pestaña Steam apps, un perfil abierto de tu amigo y los Detalles del juego públicos en su configuración de Steam.",
-        "pt": "Escolha um amigo e descubra quais jogos vocês têm em comum — e o que pode espiar na coleção dele. Precisa da sua chave Steam na aba Steam apps, um perfil aberto do amigo e os Detalhes do jogo públicos nas configurações do Steam.",
-        "de": "Wähle einen Freund und sehe, welche Spiele ihr gemeinsam habt — und was du dir in seiner Sammlung abschauen kannst. Braucht deinen Steam-Schlüssel im Reiter Steam apps, ein offenes Profil des Freundes und öffentliche Spieldetails in seinen Steam-Einstellungen.",
-        "pl": "Wybierz znajomego i sprawdź, które gry macie wspólne — i co możesz podejrzeć w jego kolekcji. Potrzebny twój klucz Steam w zakładce Steam apps, otwarty profil znajomego i publiczne Szczegóły gry w jego ustawieniach Steam.",
-        "fr": "Choisis un ami et découvre quels jeux vous avez en commun — et ce que tu peux glaner dans sa collection. Il faut ta clé Steam dans l'onglet Steam apps, un profil ouvert chez l'ami et des Détails de jeu publics dans ses réglages Steam.",
-        "tr": "Bir arkadaş seç ve hangi oyunların ortak olduğunu gör — koleksiyonunda neler var diye de göz at. Steam apps sekmesindeki Steam anahtarın, arkadaşının açık profili ve Steam ayarlarında herkese açık Oyun ayrıntıları gerekir.",
-        "it": "Scegli un amico e scopri quali giochi avete in comune — e cosa puoi sbirciare nella sua collezione. Serve la tua chiave Steam nella scheda Steam apps, un profilo aperto dell'amico e i Dettagli di gioco pubblici nelle sue impostazioni Steam.",
-    },
-    "match_select": {
-        "ru": "Друг", "uk": "Друг", "en": "Friend", "es": "Amigo",
-        "pt": "Amigo", "de": "Freund", "pl": "Znajomy", "fr": "Ami",
-        "tr": "Arkadaş", "it": "Amico",
-    },
-    "match_check": {
-        "ru": "Сравнить библиотеки", "uk": "Порівняти бібліотеки",
-        "en": "Compare libraries", "es": "Comparar bibliotecas",
-        "pt": "Comparar bibliotecas", "de": "Bibliotheken vergleichen",
-        "pl": "Porównaj biblioteki", "fr": "Comparer les bibliothèques",
-        "tr": "Kütüphaneleri karşılaştır", "it": "Confronta le librerie",
-    },
-    "match_need_key": {
-        "ru": "Сначала добавь ключ Steam и свой SteamID на вкладке «Steam apps» — без них Steam не покажет чужую библиотеку.",
-        "uk": "Спочатку додай ключ Steam і свій SteamID на вкладці «Steam apps» — без них Steam не покаже чужу бібліотеку.",
-        "en": "First add your Steam key and SteamID on the Steam apps tab — without them Steam won't reveal anyone's library.",
-        "es": "Primero añade tu clave Steam y tu SteamID en la pestaña Steam apps — sin ellos Steam no mostrará ninguna biblioteca ajena.",
-        "pt": "Primeiro adicione sua chave Steam e seu SteamID na aba Steam apps — sem eles o Steam não mostrará a biblioteca de ninguém.",
-        "de": "Füge zuerst deinen Steam-Schlüssel und deine SteamID im Reiter Steam apps hinzu — ohne sie zeigt Steam keine fremde Bibliothek.",
-        "pl": "Najpierw dodaj klucz Steam i swój SteamID w zakładce Steam apps — bez nich Steam nie pokaże cudzej biblioteki.",
-        "fr": "Ajoute d'abord ta clé Steam et ton SteamID dans l'onglet Steam apps — sans eux Steam ne montrera aucune bibliothèque étrangère.",
-        "tr": "Önce Steam apps sekmesinde Steam anahtarını ve SteamID'ni ekle — olmadan Steam kimsenin kütüphanesini göstermez.",
-        "it": "Prima aggiungi la chiave Steam e il tuo SteamID nella scheda Steam apps — senza di essi Steam non mostrerà nessuna libreria altrui.",
-    },
-    "match_loading": {
-        "ru": "Качаю библиотеку друга…", "uk": "Качаю бібліотеку друга…",
-        "en": "Loading your friend's library…",
-        "es": "Cargando la biblioteca del amigo…",
-        "pt": "Carregando a biblioteca do amigo…",
-        "de": "Lade die Bibliothek des Freundes…",
-        "pl": "Pobieram bibliotekę znajomego…",
-        "fr": "Chargement de la bibliothèque de l'ami…",
-        "tr": "Arkadaşın kütüphanesi yükleniyor…",
-        "it": "Carico la libreria dell'amico…",
-    },
-    "match_private": {
-        "ru": "У друга закрыты «Детали игры» (Steam → Настройки → Конфиденциальность). Пусть откроет — и совпадения появятся.",
-        "uk": "У друга закриті «Деталі гри» (Steam → Налаштування → Конфіденційність). Нехай відкриє — і збіги з'являться.",
-        "en": "Your friend's Game details are private (Steam → Settings → Privacy). Once they open it, the matches will appear.",
-        "es": "Los Detalles del juego de tu amigo son privados (Steam → Ajustes → Privacidad). Que los abra y aparecerán las coincidencias.",
-        "pt": "Os Detalhes do jogo do seu amigo estão privados (Steam → Configurações → Privacidade). Quando abrir, as coincidências aparecerão.",
-        "de": "Die Spieldetails deines Freundes sind privat (Steam → Einstellungen → Privatsphäre). Öffnet er sie, erscheinen die Treffer.",
-        "pl": "Szczegóły gry znajomego są prywatne (Steam → Ustawienia → Prywatność). Niech je otworzy — wtedy pojawią się zbieżności.",
-        "fr": "Les Détails de jeu de ton ami sont privés (Steam → Paramètres → Confidentialité). Qu'il les ouvre et les correspondances apparaîtront.",
-        "tr": "Arkadaşının Oyun ayrıntıları gizli (Steam → Ayarlar → Gizlilik). Açtığında ortak oyunlar belirecek.",
-        "it": "I Dettagli di gioco del tuo amico sono privati (Steam → Impostazioni → Privacy). Li aprirà e le corrispondenze appariranno.",
-    },
-    "match_error": {
-        "ru": "Не получилось связаться со Steam. Проверь интернет и попробуй ещё раз.",
-        "uk": "Не вдалося зв'язатися зі Steam. Перевір інтернет і спробуй ще раз.",
-        "en": "Couldn't reach Steam. Check the connection and try again.",
-        "es": "No se pudo contactar con Steam. Revisa la conexión y reintenta.",
-        "pt": "Não foi possível contatar o Steam. Verifique a conexão e tente de novo.",
-        "de": "Steam nicht erreichbar. Prüfe die Verbindung und versuch es erneut.",
-        "pl": "Nie udało się połączyć ze Steam. Sprawdź internet i spróbuj ponownie.",
-        "fr": "Impossible de joindre Steam. Vérifie la connexion et réessaie.",
-        "tr": "Steam'a erişilemedi. Bağlantıyı kontrol et ve tekrar dene.",
-        "it": "Impossibile contattare Steam. Controlla la connessione e riprova.",
-    },
-    "match_common": {
-        "ru": "Общие игры", "uk": "Спільні ігри", "en": "Shared games",
-        "es": "Juegos comunes", "pt": "Jogos em comum",
-        "de": "Gemeinsame Spiele", "pl": "Wspólne gry", "fr": "Jeux communs",
-        "tr": "Ortak oyunlar", "it": "Giochi in comune",
-    },
-    "match_peek": {
-        "ru": "Подсмотреть у друга", "uk": "Підсмотреть у друга",
-        "en": "Peek at your friend's shelf",
-        "es": "Espiar la estantería del amigo",
-        "pt": "Espiar a estante do amigo",
-        "de": "Im Regal des Freundes stöbern",
-        "pl": "Zajrzeć do półki znajomego",
-        "fr": "Jeter un œil à l'étagère de l'ami",
-        "tr": "Arkadaşın rafına göz at",
-        "it": "Sbircia lo scaffale dell'amico",
-    },
-    "match_hours": {
-        "ru": "ч", "uk": "г", "en": "h", "es": "h", "pt": "h", "de": "Std",
-        "pl": "godz.", "fr": "h", "tr": "sa", "it": "h",
-    },
-    "ach_names": {
-        "first_start": {
-            "ru": "Первый контакт", "uk": "Перший контакт",
-            "en": "First Contact", "es": "Primer contacto",
-            "pt": "Primeiro contato", "de": "Erster Kontakt",
-            "pl": "Pierwszy kontakt", "fr": "Premier contact",
-            "tr": "İlk temas", "it": "Primo contatto",
-        },
-        "first_start_d": {
-            "ru": "Запусти ContRolleR в первый раз", "uk": "Запусти ContRolleR уперше",
-            "en": "Launch ContRolleR for the first time",
-            "es": "Abre ContRolleR por primera vez",
-            "pt": "Abra o ContRolleR pela primeira vez",
-            "de": "Starte ContRolleR zum ersten Mal",
-            "pl": "Uruchom ContRolleR po raz pierwszy",
-            "fr": "Lance ContRolleR pour la première fois",
-            "tr": "ContRolleR'ı ilk kez başlat",
-            "it": "Avvia ContRolleR per la prima volta",
-        },
-        "time10": {
-            "ru": "Разогрев", "uk": "Розігрів", "en": "Warm-up",
-            "es": "Calentamiento", "pt": "Aquecimento", "de": "Aufwärmen",
-            "pl": "Rozgrzewka", "fr": "Échauffement", "tr": "Isınma",
-            "it": "Riscaldamento",
-        },
-        "time10_d": {
-            "ru": "Проведи в приложении 10 часов", "uk": "Проведи в застосунку 10 годин",
-            "en": "Spend 10 hours in the app",
-            "es": "Pasa 10 horas en la app",
-            "pt": "Passe 10 horas no app",
-            "de": "Verbringe 10 Stunden in der App",
-            "pl": "Spędź w aplikacji 10 godzin",
-            "fr": "Passe 10 heures dans l'app",
-            "tr": "Uygulamada 10 saat geçir",
-            "it": "Trascorri 10 ore nell'app",
-        },
-        "time50": {
-            "ru": "Ветеран ContRolleR", "uk": "Ветеран ContRolleR",
-            "en": "ContRolleR Veteran", "es": "Veterano de ContRolleR",
-            "pt": "Veterano do ContRolleR", "de": "ContRolleR-Veteran",
-            "pl": "Weteran ContRolleR", "fr": "Vétéran de ContRolleR",
-            "tr": "ContRolleR gazisi", "it": "Veterano di ContRolleR",
-        },
-        "time50_d": {
-            "ru": "Проведи в приложении 50 часов", "uk": "Проведи в застосунку 50 годин",
-            "en": "Spend 50 hours in the app",
-            "es": "Pasa 50 horas en la app",
-            "pt": "Passe 50 horas no app",
-            "de": "Verbringe 50 Stunden in der App",
-            "pl": "Spędź w aplikacji 50 godzin",
-            "fr": "Passe 50 heures dans l'app",
-            "tr": "Uygulamada 50 saat geçir",
-            "it": "Trascorri 50 ore nell'app",
-        },
-        "lib10": {
-            "ru": "Коллекционер", "uk": "Колекціонер", "en": "Collector",
-            "es": "Coleccionista", "pt": "Colecionador", "de": "Sammler",
-            "pl": "Kolekcjoner", "fr": "Collectionneur", "tr": "Koleksiyoncu",
-            "it": "Collezionista",
-        },
-        "lib10_d": {
-            "ru": "Собери библиотеку из 10 игр", "uk": "Збери бібліотеку з 10 ігор",
-            "en": "Build a library of 10 games",
-            "es": "Forma una biblioteca de 10 juegos",
-            "pt": "Monte uma biblioteca de 10 jogos",
-            "de": "Baue eine Bibliothek mit 10 Spielen",
-            "pl": "Zbuduj bibliotekę z 10 gier",
-            "fr": "Construis une bibliothèque de 10 jeux",
-            "tr": "10 oyunluk kütüphane kur",
-            "it": "Costruisci una libreria di 10 giochi",
-        },
-        "lib100": {
-            "ru": "Библиотекарь", "uk": "Бібліотекар", "en": "Librarian",
-            "es": "Bibliotecario", "pt": "Bibliotecário", "de": "Bibliothekar",
-            "pl": "Bibliotekarz", "fr": "Bibliothécaire", "tr": "Kütüphaneci",
-            "it": "Bibliotecario",
-        },
-        "lib100_d": {
-            "ru": "Собери библиотеку из 100 игр", "uk": "Збери бібліотеку зі 100 ігор",
-            "en": "Build a library of 100 games",
-            "es": "Forma una biblioteca de 100 juegos",
-            "pt": "Monte uma biblioteca de 100 jogos",
-            "de": "Baue eine Bibliothek mit 100 Spielen",
-            "pl": "Zbuduj bibliotekę ze 100 gier",
-            "fr": "Construis une bibliothèque de 100 jeux",
-            "tr": "100 oyunluk kütüphane kur",
-            "it": "Costruisci una libreria di 100 giochi",
-        },
-        "friends1": {
-            "ru": "Душа компании", "uk": "Душа компанії",
-            "en": "Soul of the Party", "es": "Alma de la fiesta",
-            "pt": "Alma da festa", "de": "Seele der Feier",
-            "pl": "Dusza towarzystwa", "fr": "Âme de la fête",
-            "tr": "Kalabalığın ruhu", "it": "L'anima della festa",
-        },
-        "friends1_d": {
-            "ru": "Добавь первого друга", "uk": "Додай першого друга",
-            "en": "Add your first friend",
-            "es": "Añade tu primer amigo",
-            "pt": "Adicione o primeiro amigo",
-            "de": "Füge deinen ersten Freund hinzu",
-            "pl": "Dodaj pierwszego znajomego",
-            "fr": "Ajoute ton premier ami",
-            "tr": "İlk arkadaşını ekle",
-            "it": "Aggiungi il primo amico",
-        },
-        "friends5": {
-            "ru": "Мостостроитель", "uk": "Мостобудівник",
-            "en": "Bridge Builder", "es": "Constructor de puentes",
-            "pt": "Construtor de pontes", "de": "Brückenbauer",
-            "pl": "Budowniczy mostów", "fr": "Bâtisseur de ponts",
-            "tr": "Köprü inşaatçısı", "it": "Costruttore di ponti",
-        },
-        "friends5_d": {
-            "ru": "Собери пятёрку друзей", "uk": "Збери п'ятірку друзів",
-            "en": "Gather five friends",
-            "es": "Reúne a cinco amigos",
-            "pt": "Reúna cinco amigos",
-            "de": "Versammle fünf Freunde",
-            "pl": "Zgromadź piątkę znajomych",
-            "fr": "Réunis cinq amis",
-            "tr": "Beş arkadaş topla",
-            "it": "Riunisci cinque amici",
-        },
-        "pad": {
-            "ru": "Мастер контроля", "uk": "Майстер контролю",
-            "en": "Master of Control", "es": "Maestro del control",
-            "pt": "Mestre do controle", "de": "Meister der Kontrolle",
-            "pl": "Mistrz kontroli", "fr": "Maître du contrôle",
-            "tr": "Kontrol ustası", "it": "Maestro del controllo",
-        },
-        "pad_d": {
-            "ru": "Подключи геймпад и загляни в тестер", "uk": "Підключи геймпад і заглянь у тестер",
-            "en": "Connect a gamepad and open the tester",
-            "es": "Conecta un mando y abre el probador",
-            "pt": "Conecte um controle e abra o testador",
-            "de": "Schließe ein Gamepad an und öffne den Tester",
-            "pl": "Podłącz pada i zajrzyj do testera",
-            "fr": "Branche une manette et ouvre le testeur",
-            "tr": "Bir oyun kolu bağla ve testere bak",
-            "it": "Collega un gamepad e apri il tester",
-        },
-        "streak7": {
-            "ru": "Постоялец", "uk": "Постоялець", "en": "Regular",
-            "es": "Habitual", "pt": "Frequentador", "de": "Stammgast",
-            "pl": "Bywalec", "fr": "Habitué", "tr": "Demirbaş",
-            "it": "Cliente fisso",
-        },
-        "streak7_d": {
-            "ru": "Заходи 7 дней подряд", "uk": "Заходи 7 днів поспіль",
-            "en": "Visit 7 days in a row",
-            "es": "Entra 7 días seguidos",
-            "pt": "Entre 7 dias seguidos",
-            "de": "Komm 7 Tage in Folge",
-            "pl": "Wchodź 7 dni z rzędu",
-            "fr": "Viens 7 jours de suite",
-            "tr": "7 gün üst üste gir",
-            "it": "Entra 7 giorni di fila",
-        },
-        "festive": {
-            "ru": "Снежный король", "uk": "Сніжний король",
-            "en": "Snow Monarch", "es": "Monarca de la nieve",
-            "pt": "Monarca da neve", "de": "Schneekönig",
-            "pl": "Śnieżny król", "fr": "Monarque des neiges",
-            "tr": "Kar hükümdarı", "it": "Monarca della neve",
-        },
-        "festive_d": {
-            "ru": "Застать ContRolleR в новогоднем оформлении",
-            "uk": "Застати ContRolleR у новорічному оформленні",
-            "en": "Catch ContRolleR in its New Year's outfit",
-            "es": "Pilla ContRolleR con su atuendo navideño",
-            "pt": "Pegue o ContRolleR com seu traje de Ano Novo",
-            "de": "Erwische ContRolleR im Neujahrsoutfit",
-            "pl": "Zastań ContRolleR w noworocznym wystroju",
-            "fr": "Surprends ContRolleR en costume du Nouvel An",
-            "tr": "ContRolleR'ı yeni yıl kıyafetiyle yakala",
-            "it": "Becca ContRolleR in abito di Capodanno",
-        },
-        "match": {
-            "ru": "Знаток друзей", "uk": "Знавець друзів",
-            "en": "Friend Connoisseur", "es": "Experto en amigos",
-            "pt": "Entendedor de amigos", "de": "Freundeskenner",
-            "pl": "Znawca znajomych", "fr": "Connaisseur d'amis",
-            "tr": "Arkadaş ustası", "it": "Intendente di amici",
-        },
-        "match_d": {
-            "ru": "Сравни библиотеки хотя бы с одним другом",
-            "uk": "Порівняй бібліотеки хоча б з одним другом",
-            "en": "Compare libraries with at least one friend",
-            "es": "Compara bibliotecas con al menos un amigo",
-            "pt": "Compare bibliotecas com ao menos um amigo",
-            "de": "Vergleiche Bibliotheken mit mindestens einem Freund",
-            "pl": "Porównaj biblioteki z choćby jednym znajomym",
-            "fr": "Compare tes bibliothèques avec au moins un ami",
-            "tr": "En az bir arkadaşımla kütüphaneyi karşılaştır",
-            "it": "Confronta le librerie con almeno un amico",
-        },
-        "multilingual": {
-            "ru": "Полиглот", "uk": "Поліглот", "en": "Polyglot",
-            "es": "Políglota", "pt": "Poliglota", "de": "Polyglott",
-            "pl": "Poliglota", "fr": "Polyglotte", "tr": "Çok dilli",
-            "it": "Poliglotta",
-        },
-        "multilingual_d": {
-            "ru": "Переключи язык интерфейса", "uk": "Переключи мову інтерфейсу",
-            "en": "Switch the interface language",
-            "es": "Cambia el idioma de la interfaz",
-            "pt": "Mude o idioma da interface",
-            "de": "Wechsle die Sprache der Oberfläche",
-            "pl": "Zmień język interfejsu",
-            "fr": "Change la langue de l'interface",
-            "tr": "Arayüz dilini değiştir",
-            "it": "Cambia la lingua dell'interfaccia",
-        },
-        "cloud": {
-            "ru": "Облачный странник", "uk": "Хмарний мандрівник",
-            "en": "Cloud Wanderer", "es": "Viajero de la nube",
-            "pt": "Viajante da nuvem", "de": "Wolkenwanderer",
-            "pl": "Obłoczny wędrowiec", "fr": "Vagabond des nuages",
-            "tr": "Bulut gezgini", "it": "Viandante delle nuvole",
-        },
-        "cloud_d": {
-            "ru": "Сохрани прогресс в облако", "uk": "Збережи прогрес у хмару",
-            "en": "Save your progress to the cloud",
-            "es": "Guarda tu progreso en la nube",
-            "pt": "Salve o progresso na nuvem",
-            "de": "Sichere deinen Fortschritt in der Cloud",
-            "pl": "Zapisz progres w chmurze",
-            "fr": "Sauvegarde ta progression dans le cloud",
-            "tr": "İlerlemeni buluta kaydet",
-            "it": "Salva i progressi sul cloud",
-        },
+    "en": {
+        "tab_title": "Extras",
+        "info_tip": "What is this tab?",
+        "info_body": (
+            "“Extras” is a small reward station of ContRolleR.\n\n"
+            "• Achievements unlock from your real data: app hours, library size, friends, "
+            "messages, login streak.\n"
+            "• Gamepad tester — plug a controller and move the sticks: axes, d-pad and buttons "
+            "react live. Handy to check the pad works at all.\n"
+            "• “What matches?” — paste a friend's SteamID64 and see games you both own.\n"
+            "• Wishlist — add a game, the button checks the Steam discount.\n"
+            "• Session tracker — press “Start” before playing and “Stop” after: see weekly hours.\n"
+            "• Autostart and streak toggles are right here.\n\n"
+            "Data is stored locally in the ContRolleR folder."
+        ),
+        "ach_title": "Achievements",
+        "unlocked": "Unlocked",
+        "gp_title": "Gamepad tester",
+        "gp_none": "No gamepad found — connect a controller and press Refresh",
+        "gp_refresh": "Refresh",
+        "gp_engine": "Engine",
+        "gp_axes": "Axes",
+        "gp_buttons": "Buttons",
+        "match_title": "What matches?",
+        "match_hint": "Friend's SteamID64 (17 digits)",
+        "match_btn": "Compare",
+        "match_none": "No shared games (or the profile is private)",
+        "match_private": "Failed: the friend has “Game details” set to private in Steam",
+        "match_nokey": "No Steam Web API key — set it on the Steam apps tab",
+        "match_both": "Shared games",
+        "match_only": "Friend has it, you don't",
+        "match_need": "Fill in both fields",
+        "streak_title": "Login streak",
+        "streak_cur": "Current streak",
+        "streak_best": "Personal best",
+        "auto_title": "Autostart with Windows",
+        "auto_on": "The app will start together with Windows",
+        "wish_title": "Wishlist",
+        "wish_hint": "AppID or a link to the game page",
+        "wish_add": "Add",
+        "wish_check": "Check discounts",
+        "wish_disc": "Discount",
+        "wish_nodisc": "No discount right now",
+        "wish_free": "Free / no price",
+        "sess_title": "Session tracker",
+        "sess_hint": "Game name",
+        "sess_start": "Start",
+        "sess_stop": "Stop",
+        "sess_running": "Session running",
+        "sess_week": "Last 7 days",
+        "ok": "Got it",
+        "close": "Close",
     },
 }
 
+_DEF_LANG = "ru"
 
-def load_lang():
-    m = _M()
+def _lang():
     try:
-        if m is not None:
-            return m.load_settings().get("lang") or "ru"
+        code = str(_settings().get("lang", "") or "").lower()
+        code = code.split("_")[0].split("-")[0]
+        return code if code in _STR else _DEF_LANG
     except Exception:
-        pass
-    return "ru"
+        return _DEF_LANG
 
+def _t(key):
+    d = _STR.get(_lang()) or _STR[_DEF_LANG]
+    return d.get(key) or _STR[_DEF_LANG].get(key) or key
 
-def T(key):
-    row = TR.get(key) or {}
-    lang = load_lang()
-    return row.get(lang) or row.get("ru") or key
+# Названия и описания достижений: ru + en, остальные языки берут en
+_ACH_TEXT = {
+    "first_run": ("Первый запуск", "Добро пожаловать в ContRolleR"),
+    "app_10h": ("Десять часов в ContRolleR", "Проведи 10 часов в приложении"),
+    "app_50h": ("Пятидесятник", "Проведи 50 часов в приложении"),
+    "lib_10": ("Собиратель", "10 игр в библиотеке"),
+    "lib_100": ("Библиотекарь", "100 игр в библиотеке"),
+    "friend_1": ("Первый друг", "Добавь первого друга"),
+    "friend_5": ("Компания", "Пять друзей в списке"),
+    "msg_1": ("Первое слово", "Отправь первое сообщение в чате"),
+    "msg_50": ("Болтун", "50 сообщений в чатах"),
+    "streak_7": ("Постоялец", "Заходи 7 дней подряд"),
+    "pad": ("Мастер контроля", "Подключи геймпад"),
+    "compare": ("Совместитель", "Сравни библиотеку с другом"),
+    "lang": ("Полиглот", "Попробуй два разных языка интерфейса"),
+    "cloud": ("Небожитель", "Зайди в облако"),
+    "festive": ("Снежный король", "Застань новогоднее оформление"),
+}
+_ACH_TEXT_EN = {
+    "first_run": ("First launch", "Welcome to ContRolleR"),
+    "app_10h": ("Ten hours in", "Spend 10 hours in the app"),
+    "app_50h": ("Half-hundred", "Spend 50 hours in the app"),
+    "lib_10": ("Collector", "10 games in the library"),
+    "lib_100": ("Librarian", "100 games in the library"),
+    "friend_1": ("First friend", "Add your first friend"),
+    "friend_5": ("The gang", "Five friends in the list"),
+    "msg_1": ("First words", "Send your first chat message"),
+    "msg_50": ("Chatterbox", "50 chat messages"),
+    "streak_7": ("Regular", "Visit 7 days in a row"),
+    "pad": ("Master of control", "Connect a gamepad"),
+    "compare": ("Matcher", "Compare libraries with a friend"),
+    "lang": ("Polyglot", "Try two interface languages"),
+    "cloud": ("Sky dweller", "Use the cloud"),
+    "festive": ("Snow king", "Catch the New Year theme"),
+}
 
-
-def ach_T(key):
-    row = TR.get("ach_names") or {}
-    r = row.get(key) or {}
-    lang = load_lang()
-    return r.get(lang) or r.get("ru") or key
-
-
-# ---------- цвета ----------
-
-_FALLBACK = {"card": "#1A1A2E", "sidebar": "#14141F", "accent": "#7C4DFF",
-             "accent_dim": "#2E1A3F", "text": "#FFFFFF", "text_sec": "#A0A0A0",
-             "ok": "#2E5A3F"}
-
-
-def C(key):
-    try:
-        return _M().PAL[key]
-    except Exception:
-        return _FALLBACK.get(key, "#7C4DFF")
-
-
-# ---------- ачивки ----------
-
-ACH_DEFS = [
-    ("first_start", 1, "🚀"),
-    ("time10", 36000, "⏱"),
-    ("time50", 180000, "🌙"),
-    ("lib10", 10, "📦"),
-    ("lib100", 100, "🏛"),
-    ("friends1", 1, "🤝"),
-    ("friends5", 5, "🌉"),
-    ("pad", 1, "🎮"),
-    ("streak7", 7, "🔥"),
-    ("festive", 1, "❄️"),
-    ("match", 1, "🔍"),
-    ("multilingual", 1, "🌍"),
-    ("cloud", 1, "☁️"),
+_ACH_DEFS = [
+    ("first_run", "🚀", 1, lambda s: (1, 1)),
+    ("app_10h", "⏱", 36000, lambda s: (int(s.get("app_sec", 0)), 36000)),
+    ("app_50h", "🌙", 180000, lambda s: (int(s.get("app_sec", 0)), 180000)),
+    ("lib_10", "📚", 10, lambda s: (s.get("games", 0), 10)),
+    ("lib_100", "🏛", 100, lambda s: (s.get("games", 0), 100)),
+    ("friend_1", "🤝", 1, lambda s: (s.get("friends", 0), 1)),
+    ("friend_5", "👯", 5, lambda s: (s.get("friends", 0), 5)),
+    ("msg_1", "💬", 1, lambda s: (s.get("msgs", 0), 1)),
+    ("msg_50", "📮", 50, lambda s: (s.get("msgs", 0), 50)),
+    ("streak_7", "🔥", 7, lambda s: (s.get("streak_best", 0), 7)),
+    ("pad", "🎮", 1, lambda s: (s.get("pad", 0), 1)),
+    ("compare", "🔍", 1, lambda s: (s.get("compared", 0), 1)),
+    ("lang", "🌐", 2, lambda s: (s.get("langs", 0), 2)),
+    ("cloud", "☁", 1, lambda s: (s.get("cloud", 0), 1)),
+    ("festive", "❄", 1, lambda s: (s.get("festive", 0), 1)),
 ]
 
+# ------------ 35 СЛУЧАЙНЫХ ДОСТИЖЕНИЙ (сид стабильный) --------------
 
-def _read_json(path, default):
+import random
+
+_RND_TPL = [
+    # (метрика из _stats, пороги, подпись ru, подпись en, иконка)
+    ("app_sec", (7200, 14400, 28800, 54000, 90000, 126000, 162000, 216000),
+     "ч в приложении", "h in app", "⏱"),
+    ("games", (5, 15, 30, 50, 80, 120, 200, 300, 450),
+     "игр в библиотеке", "games in library", "📚"),
+    ("friends", (2, 3, 4, 6, 8, 10, 15, 20),
+     "друзей в списке", "friends in list", "👥"),
+    ("msgs", (5, 10, 20, 40, 75, 100, 150, 250, 400),
+     "сообщений в чатах", "chat messages", "💬"),
+    ("streak_best", (2, 3, 4, 5, 6, 8, 10, 12, 14, 20),
+     "дней входа подряд", "login days in a row", "🔥"),
+    ("compared", (2, 3, 5, 8, 10, 15, 20),
+     "сравнений библиотек", "library comparisons", "🔍"),
+    ("langs", (2, 3),
+     "языка интерфейса", "interface languages", "🌐"),
+    ("wishes", (1, 3, 5, 8, 12),
+     "игр в вишлисте", "games in wishlist", "⭐"),
+    ("sessions", (1, 3, 5, 10, 15),
+     "сессий записано", "sessions tracked", "🎮"),
+]
+_RND_MAP = {m: (th, ru, en, ic) for m, th, ru, en, ic in _RND_TPL}
+
+_RND_TITLES = {
+    "app_sec": (["Часовщик", "Марафонец", "Ночная смена", "Затворник"],
+                ["Timekeeper", "Marathoner", "Night shift", "Homebody"]),
+    "games": (["Коллекционер", "Библиотекарь", "Магнат", "Архивариус"],
+              ["Collector", "Librarian", "Mogul", "Archivist"]),
+    "friends": (["Душа компании", "Талисман", "Заводила", "Ветеран сети"],
+                ["Life of the party", "Charm", "Icebreaker", "Net veteran"]),
+    "msgs": (["Глашатай", "Оратор", "Рассказчик", "Голос эпохи"],
+             ["Herald", "Orator", "Storyteller", "Voice of ages"]),
+    "streak_best": (["Постоялец", "Пунктуальный", "Ежедневник", "Рассветный"],
+                    ["Regular", "Punctual", "Daymaker", "Dawn rider"]),
+    "compared": (["Аналитик", "Эрудит", "Связной", "Сличитель"],
+                 ["Analyst", "Erudite", "Linker", "Comparer"]),
+    "langs": (["Лингвист"], ["Linguist"]),
+    "wishes": (["Мечтатель", "Корзинщик", "Охотник за скидками"],
+               ["Dreamer", "Basket keeper", "Deal hunter"]),
+    "sessions": (["Летописец партий", "Хронометрист"],
+                 ["Game diarist", "Chronometrist"]),
+}
+
+_ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+
+_ACH_SEED = {"v": None}
+
+def _random_ach_defs():
+    """35 рандомных достижений по сиду из extras_achievements.json.
+    Набор у каждого пользователя свой, но не меняется между запусками."""
+    seed = _ACH_SEED["v"]
+    if seed is None:
+        d = _jload("extras_achievements.json", {})
+        if not isinstance(d, dict):
+            d = {}
+        seed = d.get("seed")
+        if not isinstance(seed, int) or seed <= 0:
+            seed = random.randrange(1, 2 ** 31)
+            d["seed"] = seed
+            _jsave("extras_achievements.json", d)
+        _ACH_SEED["v"] = seed
+    rng = random.Random(seed)
+    pool = []
+    for metric, thrs, _ru, _en, _ic in _RND_TPL:
+        for t in thrs:
+            pool.append((metric, t))
+    rng.shuffle(pool)
+    picked = pool[:35]
+    per_metric = {}
+    defs = []
+    for metric, thr in picked:
+        th, ru_u, en_u, icon = _RND_MAP[metric]
+        n = per_metric.get(metric, 0)
+        per_metric[metric] = n + 1
+        titles = _RND_TITLES[metric]
+        rname = titles[0][n % len(titles[0])] + " " + _ROMAN[min(n // len(titles[0]), 9)]
+        ename = titles[1][n % len(titles[1])] + " " + _ROMAN[min(n // len(titles[1]), 9)]
+        aid = f"rnd_{metric}_{thr}"
+        if metric == "app_sec":
+            rgoal = f"Достигни {thr // 3600} ч в приложении"
+            egoal = f"Reach {thr // 3600} h in the app"
+        else:
+            rgoal = f"Достигни: {thr} {ru_u}"
+            egoal = f"Reach: {thr} {en_u}"
+        _ACH_TEXT[aid] = (rname, rgoal)
+        _ACH_TEXT_EN[aid] = (ename, egoal)
+        defs.append((aid, icon, thr,
+                     lambda s, m=metric, t=thr: (int(s.get(m, 0) or 0), t)))
+    return defs
+
+def _ACH_ALL():
+    return list(_ACH_DEFS) + _random_ach_defs()
+
+# ------------------------- ДАННЫЕ ----------------------------------
+
+def _data_dir():
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        p = os.path.join(appdata, "ContRolleR")
+        try:
+            os.makedirs(p, exist_ok=True)
+            return p
+        except Exception:
+            pass
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        return os.path.dirname(os.path.abspath(sys.modules["__main__"].__file__))
+    except Exception:
+        return os.getcwd()
+
+_DATA = _data_dir()
+
+def _jload(name, default):
+    try:
+        with open(os.path.join(_DATA, name), "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return default
 
-
-def _write_json(path, data):
+def _jsave(name, d):
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception as e:
-        print("extras: не удалось сохранить", path, e)
-
-
-def _time_total():
-    """Сумма секунд из time_stats.json — то же, что считает Time App."""
-    d = _read_json(os.path.join(_data_dir(), "time_stats.json"), {})
-    days = d.get("days") or {}
-    return sum(days.values())
-
-
-def _streak():
-    """Сколько дней подряд заходил (по датам в time_stats.json)."""
-    d = _read_json(os.path.join(_data_dir(), "time_stats.json"), {})
-    days = set((d.get("days") or {}).keys())
-    if not days:
-        return 0
-    import datetime
-    streak, day = 0, datetime.date.today()
-    if time.strftime("%Y-%m-%d", time.localtime()) not in days:
-        day -= datetime.timedelta(days=1)
-    while time.strftime("%Y-%m-%d", day.timetuple()) in days:
-        streak += 1
-        day -= datetime.timedelta(days=1)
-    return streak
-
-
-def _lib_count():
-    games = None
-    m = _M()
-    if m is not None and hasattr(m, "load_from_cache"):
-        games = m.load_from_cache()
-    if games is None:
-        d = _read_json(os.path.join(_data_dir(), "steam_cache.json"), {})
-        games = d.get("games") or []
-    return len(games or [])
-
-
-def _friends_count():
-    d = _read_json(os.path.join(_data_dir(), "friends.json"), {})
-    return len(d.get("friends") or [])
-
-
-def _lang_set():
-    m = _M()
-    try:
-        lang = (m.load_settings().get("lang") if m else None) or ""
+        with open(os.path.join(_DATA, name), "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
     except Exception:
-        lang = ""
-    return 1 if lang and lang != "ru" else 0
-
-
-def _cloud_set():
-    m = _M()
-    try:
-        st = (m.load_settings() if m else None) or {}
-    except Exception:
-        st = {}
-    return 1 if st.get("account") else 0
-
-
-def _festive_now():
-    m = _M()
-    try:
-        return 1 if (m and m.festive_active()) else 0
-    except Exception:
-        return 0
-
-
-def measure_state():
-    """Текущие значения всех счётчиков: {ключ: (value, goal)}."""
-    return {
-        "first_start": (1, 1),
-        "time10": (_time_total(), 36000),
-        "time50": (_time_total(), 180000),
-        "lib10": (_lib_count(), 10),
-        "lib100": (_lib_count(), 100),
-        "friends1": (_friends_count(), 1),
-        "friends5": (_friends_count(), 5),
-        "pad": (_read_json(PAD_FILE, {}).get("pad_connected", 0), 1),
-        "streak7": (_streak(), 7),
-        "festive": (_festive_now(), 1),
-        "match": (_read_json(PAD_FILE, {}).get("match_done", 0), 1),
-        "multilingual": (_lang_set(), 1),
-        "cloud": (_cloud_set(), 1),
-    }
-
-
-def recheck_achievements():
-    """Открывает всё, что уже заслужено, и возвращает список новых ключей."""
-    state = measure_state()
-    saved = _read_json(ACH_FILE, {})
-    unlocked = saved.get("unlocked") or {}
-    fresh = []
-    for key, _goal, _ico in ACH_DEFS:
-        value, goal = state.get(key, (0, 1))
-        if goal and value >= goal and key not in unlocked:
-            unlocked[key] = time.strftime("%Y-%m-%d")
-            fresh.append(key)
-    saved["unlocked"] = unlocked
-    _write_json(ACH_FILE, saved)
-    return fresh
-
-
-def achievement_rows():
-    state = measure_state()
-    saved = _read_json(ACH_FILE, {}).get("unlocked") or {}
-    rows = []
-    for key, goal, ico in ACH_DEFS:
-        value = state.get(key, (0, 1))[0]
-        done = key in saved
-        rows.append({"key": key, "ico": ico, "done": done,
-                     "value": value, "goal": goal,
-                     "date": saved.get(key, "")})
-    return rows
-
-
-# ---------- геймпад ----------
-
-PAD_POLL_MS = 90
-
-# имена осей winmm: X Y Z R U V
-_WINMM_AXES = ["X", "Y", "Z", "Rx", "Ry", "Rz"]
-_BUTTON_TOTAL = 32
-_POV_DIRS = {
-    -1: "•", 0: "↑", 4500: "↗", 9000: "→", 13500: "↘", 18000: "↓",
-    22500: "↙", 27000: "←", 31500: "↖",
-}
-
-
-def _winmm_devices():
-    """Список подключённых джойстиков через winmm (DirectInput-совместимые)."""
-    out = []
-    try:
-        winmm = ctypes.windll.winmm
-        n = winmm.joyGetNumDevs()
-        caps = ctypes.create_string_buffer(656)   # JOYCAPSW ~ 656 байт
-        for i in range(min(n, 16)):
-            if winmm.joyGetPosEx(i, None) == 167:  # JOYERR_UNPLUGGED без буфера
-                continue
-            if getattr(winmm, "joyGetDevCapsW", None):
-                ok = winmm.joyGetDevCapsW(i, caps, len(caps))
-                name = caps.raw[16:16 + 64].decode("utf-16-le", "ignore")
-                name = name.split("\x00")[0] or f"Gamepad {i + 1}"
-            else:
-                name = f"Gamepad {i + 1}"
-            out.append({"id": i, "name": name})
-    except Exception as e:
-        print("extras: winmm недоступен:", e)
-    return out
-
-
-def _winmm_state(idx):
-    """Состояние одного устройства: оси 0..1, крестовина, кнопки."""
-    class JOYINFOEX(ctypes.Structure):
-        _fields_ = [(n, ctypes.wintypes.DWORD) for n in
-                    ("dwSize", "dwXpos", "dwYpos", "dwZpos", "dwRpos",
-                     "dwUpos", "dwVpos", "dwButtons", "dwButtonNumber",
-                     "dwPOV", "dwReserved1", "dwReserved2")]
-
-    ji = JOYINFOEX()
-    ji.dwSize = ctypes.sizeof(JOYINFOEX)
-    ji.dwFlags = 0x00FF  # JOY_RETURNALL
-    res = ctypes.windll.winmm.joyGetPosEx(idx, ctypes.byref(ji))
-    if res != 0:
-        return None
-    axes = [getattr(ji, n) / 65535.0 for n in
-            ("dwXpos", "dwYpos", "dwZpos", "dwRpos", "dwUpos", "dwVpos")]
-    pov = ji.dwPOV if ji.dwPOV != 65535 else -1
-    return {"axes": axes, "pov": pov, "buttons": ji.dwButtons}
-
-
-def _pygame_devices():
-    out = []
-    try:
-        import pygame
-        if not pygame.get_init():
-            pygame.init()
-        if not pygame.joystick.get_init():
-            pygame.joystick.init()
-        for i in range(pygame.joystick.get_count()):
-            try:
-                js = pygame.joystick.Joystick(i)
-                out.append({"id": i, "name": js.get_name() or f"Gamepad {i + 1}",
-                            "js": js})
-            except Exception:
-                pass
-    except Exception as e:
-        print("extras: pygame недоступен:", e)
-    return out
-
-
-def _pygame_state(js):
-    try:
-        import pygame
-        pygame.event.pump()
-        axes = []
-        for a in range(min(js.get_numaxes(), 8)):
-            v = js.get_axis(a)
-            axes.append((v + 1.0) / 2.0 if abs(v) <= 1.0 else 0.5)
-        buttons = 0
-        for b in range(min(js.get_numbuttons(), _BUTTON_TOTAL)):
-            if js.get_button(b):
-                buttons |= (1 << b)
-        hat = (0, 0)
-        if js.get_numhats() > 0:
-            hat = js.get_hat(0)
-        return {"axes": axes, "pov": _hat_to_pov(hat), "buttons": buttons}
-    except Exception:
-        return None
-
-
-def _hat_to_pov(hat):
-    x, y = hat
-    if x == 0 and y == 0:
-        return -1
-    angle = {(-1, 1): 31500, (0, 1): 0, (1, 1): 4500,
-             (-1, 0): 27000, (1, 0): 9000,
-             (-1, -1): 22500, (0, -1): 18000, (1, -1): 13500}
-    return angle.get((x, y), -1)
-
-
-def _pov_label(pov):
-    if pov is None or pov < 0 or pov >= 65535:
-        return T("pad_neutral")
-    if pov in _POV_DIRS:
-        return _POV_DIRS[pov]
-    step = round(pov / 4500) * 4500 % 36000
-    return _POV_DIRS.get(step, "•")
-
-
-def build_pad_view(page):
-    backend = "winmm"
-    try:
-        import pygame  # noqa: F401
-        backend = "pygame"
-    except ImportError:
         pass
 
-    pad_list = {"items": [], "chosen": None}
+_SETTINGS_NAMES = ("settings.json", "config.json")
 
-    state_label = ft.Text("", size=13, color=C("text_sec"))
-    name_label = ft.Text("", size=18, weight=ft.FontWeight.BOLD,
-                         color=C("text"))
+def _settings():
+    for n in _SETTINGS_NAMES:
+        d = _jload(n, None)
+        if isinstance(d, dict):
+            return d
+    return {}
 
-    axis_bars = {n: ft.ProgressBar(value=0.5, bar_height=8,
-                                   color=C("accent"), bgcolor=C("accent_dim"),
-                                   expand=True) for n in _WINMM_AXES}
-    axis_rows = ft.Column(
-        [ft.Row([ft.Container(ft.Text(n, size=12, color=C("text_sec")),
-                              width=36), bar])
-         for n, bar in axis_bars.items()], spacing=8)
+# ------------------------- АНТИ-СПАМ ЧАТА ---------------------------
 
-    pov_label = ft.Text("•", size=34, color=C("text"))
+_last_send = {"ts": 0.0}
 
-    def btn_cell(i):
-        return ft.Container(width=30, height=30, border_radius=15,
-                            bgcolor=C("accent_dim"),
-                            alignment=ft.alignment.center,
-                            tooltip=f"{i + 1}")
+def chat_can_send():
+    """True, если отправка разрешена (не чаще CHAT_MIN_INTERVAL)."""
+    now = time.time()
+    if now - _last_send["ts"] >= CHAT_MIN_INTERVAL:
+        _last_send["ts"] = now
+        return True
+    return False
 
-    btn_cells = [btn_cell(i) for i in range(_BUTTON_TOTAL)]
-    btn_grid = ft.Row(btn_cells, wrap=True, spacing=6, run_spacing=6)
+# ------------------------- СТАТИСТИКА -------------------------------
 
-    body = ft.Column(
-        [
-            ft.Row([name_label, ft.Container(expand=True), state_label]),
-            ft.Container(height=8),
-            ft.Text(T("pad_axes"), size=14, weight=ft.FontWeight.BOLD,
-                    color=C("text")),
-            axis_rows,
-            ft.Container(height=10),
-            ft.Row([ft.Text(T("pad_pov"), size=14,
-                            weight=ft.FontWeight.BOLD, color=C("text")),
-                    pov_label], spacing=16),
-            ft.Container(height=10),
-            ft.Text(T("pad_buttons"), size=14, weight=ft.FontWeight.BOLD,
-                    color=C("text")),
-            btn_grid,
-        ],
-        spacing=6,
-    )
+def _lib_count():
+    d = _jload("steam_cache.json", [])
+    if isinstance(d, dict):
+        for k in ("games", "items", "data"):
+            v = d.get(k)
+            if isinstance(v, list):
+                return len(v)
+        return len(d)
+    if isinstance(d, list):
+        return len(d)
+    return 0
 
-    live = {"stop": False, "started": False}
+_PAD_SEEN = {"v": False}
 
-    def refresh_devices():
-        if backend == "pygame":
-            pad_list["items"] = _pygame_devices()
-        else:
-            pad_list["items"] = _winmm_devices()
-        if pad_list["items"]:
-            pad_list["chosen"] = pad_list["items"][0]
-            name_label.value = pad_list["items"][0]["name"]
-            state_label.value = ""
-            if PAD_FILE and not _read_json(PAD_FILE, {}).get("pad_connected"):
-                saved = _read_json(PAD_FILE, {})
-                saved["pad_connected"] = 1
-                _write_json(PAD_FILE, saved)
-        else:
-            pad_list["chosen"] = None
-            name_label.value = ""
-            state_label.value = T("pad_none")
+def pad_seen():
+    return bool(_PAD_SEEN["v"])
 
-    def poll_loop():
-        while not live["stop"]:
+def _stats():
+    st = {}
+    ts = _jload("time_stats.json", {})
+    days = ts.get("days", ts) if isinstance(ts, dict) else {}
+    total = 0.0
+    if isinstance(days, dict):
+        for v in days.values():
             try:
-                dev = pad_list["chosen"]
-                if dev is None:
-                    time.sleep(PAD_POLL_MS / 1000.0)
-                    continue
-                if backend == "pygame":
-                    st = _pygame_state(dev.get("js")) if dev.get("js") \
-                        else None
-                else:
-                    st = _winmm_state(dev.get("id"))
-                if st is None:
-                    time.sleep(PAD_POLL_MS / 1000.0)
-                    continue
-                for i, n in enumerate(_WINMM_AXES):
-                    if i < len(st["axes"]):
-                        axis_bars[n].value = st["axes"][i]
-                pov_label.value = _pov_label(st["pov"])
-                for i, cell in enumerate(btn_cells):
-                    on = bool(st["buttons"] & (1 << i))
-                    cell.bgcolor = C("accent") if on else C("accent_dim")
+                total += float(v)
+            except Exception:
+                pass
+    st["app_sec"] = total
+    st["games"] = _lib_count()
+    fr = _jload("friends.json", {})
+    st["friends"] = len(fr.get("friends", []) or [])
+    chats = fr.get("chats") or {}
+    msgs = 0
+    for c in chats.values():
+        if isinstance(c, dict):
+            msgs += len(c.get("messages", []) or [])
+    st["msgs"] = msgs
+    sr = _jload("extras_streak.json", {})
+    st["streak_best"] = int(sr.get("best", 0) or 0)
+    st["pad"] = 1 if _PAD_SEEN["v"] else 0
+    ex = _jload("extras_state.json", {})
+    st["compared"] = int(ex.get("compared", 0) or 0)
+    st["langs"] = len(ex.get("langs", []) or [])
+    wl = _jload("extras_wishlist.json", [])
+    st["wishes"] = len(wl) if isinstance(wl, list) else 0
+    ss = _jload("extras_sessions.json", {})
+    st["sessions"] = len(ss.get("log", []) or []) if isinstance(ss, dict) else 0
+    s = _settings()
+    st["cloud"] = 1 if (s.get("cloud") or s.get("oauth") or s.get("provider")) else 0
+    st["festive"] = 1 if s.get("festive") else 0
+    return st
+
+def update_achievements():
+    """Пересчитывает все достижения. Возвращает статистику для отрисовки."""
+    st = _stats()
+    d = _jload("extras_achievements.json", {})
+    if not isinstance(d, dict):
+        d = {}
+    changed = False
+    today = time.strftime("%Y-%m-%d")
+    for aid, _icon, target, fn in _ACH_ALL():
+        try:
+            cur = int(fn(st)[0])
+        except Exception:
+            cur = 0
+        if cur >= target and aid not in d:
+            d[aid] = {"date": today}
+            changed = True
+    if changed:
+        _jsave("extras_achievements.json", d)
+    return st
+
+def update_streak():
+    import datetime as _dt
+    today = _dt.date.today().isoformat()
+    d = _jload("extras_streak.json", {})
+    if not isinstance(d, dict):
+        d = {}
+    if d.get("last") != today:
+        yest = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+        d["cur"] = int(d.get("cur", 0)) + 1 if d.get("last") == yest else 1
+        d["last"] = today
+        d["best"] = max(int(d.get("best", 0)), int(d.get("cur", 0)))
+        _jsave("extras_streak.json", d)
+    return d
+
+def _track_lang():
+    ex = _jload("extras_state.json", {})
+    if not isinstance(ex, dict):
+        ex = {}
+    langs = ex.get("langs")
+    if not isinstance(langs, list):
+        langs = []
+    if _lang() not in langs:
+        langs.append(_lang())
+        ex["langs"] = langs
+        _jsave("extras_state.json", ex)
+
+# ------------------------- ГЕЙМПАД ----------------------------------
+
+class _JOYINFOEX(ctypes.Structure):
+    _fields_ = [("dwSize", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                ("dwXpos", ctypes.c_ulong), ("dwYpos", ctypes.c_ulong),
+                ("dwZpos", ctypes.c_ulong), ("dwRpos", ctypes.c_ulong),
+                ("dwUpos", ctypes.c_ulong), ("dwVpos", ctypes.c_ulong),
+                ("dwButtons", ctypes.c_ulong)]
+
+_winmm = {"dll": None, "tried": False}
+
+def _get_winmm():
+    if not _winmm["tried"]:
+        _winmm["tried"] = True
+        try:
+            _winmm["dll"] = ctypes.WinDLL("winmm")
+        except Exception:
+            try:
+                _winmm["dll"] = ctypes.CDLL("winmm.dll")
+            except Exception:
+                _winmm["dll"] = None
+    return _winmm["dll"]
+
+def _pad_poll_winmm():
+    dll = _get_winmm()
+    if dll is None:
+        return None
+    info = _JOYINFOEX()
+    info.dwSize = ctypes.sizeof(_JOYINFOEX)
+    info.dwFlags = 0xFF
+    try:
+        if dll.joystickGetPosEx(0, ctypes.byref(info)) != 0:
+            return None
+    except Exception:
+        return None
+    def norm(v):
+        return (float(v) - 32767.5) / 32767.5
+    return {
+        "axes": [norm(info.dwXpos), norm(info.dwYpos),
+                 norm(info.dwZpos), norm(info.dwRpos)],
+        "buttons": info.dwButtons,
+        "engine": "winmm",
+    }
+
+_pad_pygame = {"ready": None}
+
+def _pad_poll_pygame():
+    if _pad_pygame["ready"] is None:
+        try:
+            import pygame
+            pygame.init()
+            pygame.joystick.init()
+            _pad_pygame["ready"] = pygame
+        except Exception:
+            _pad_pygame["ready"] = False
+    pg = _pad_pygame["ready"]
+    if not pg:
+        return None
+    try:
+        if pg.joystick.get_count() == 0:
+            return None
+        js = pg.joystick.Joystick(0)
+        js.init()
+        axes = [js.get_axis(i) for i in range(min(4, js.get_numaxes()))]
+        btns = 0
+        for i in range(min(16, js.get_numbuttons())):
+            if js.get_button(i):
+                btns |= (1 << i)
+        return {"axes": axes, "buttons": btns, "engine": "pygame"}
+    except Exception:
+        return None
+
+def _pad_poll():
+    r = _pad_poll_pygame()
+    if r:
+        _PAD_SEEN["v"] = True
+        return r
+    r = _pad_poll_winmm()
+    if r:
+        _PAD_SEEN["v"] = True
+    return r
+
+class PadTester:
+    def __init__(self, pal):
+        import flet as ft
+        self.pal = pal
+        self.ft = ft
+        self._alive = True
+        self.state = {"axes": [0.0, 0.0, 0.0, 0.0], "buttons": 0, "engine": "—"}
+        self.status = ft.Text(_t("gp_none"), size=13, color=pal.get("text_sec", "#A0A0A0"))
+        self.bars = [ft.ProgressBar(value=0.5, width=200, color=pal.get("accent", "#8A63FF"))
+                     for _ in range(4)]
+        self.axis_lbls = [ft.Text("0.00", size=11, color=pal.get("text_sec", "#A0A0A0"))
+                          for _ in range(4)]
+        self.btn_dots = [ft.Container(width=18, height=18, border_radius=9,
+                                      bgcolor=pal.get("card", "#1D1830"),
+                                      border=ft.border.all(1, pal.get("text_sec", "#555")))
+                         for _ in range(16)]
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def build(self):
+        ft = self.ft
+        pal = self.pal
+        rows = []
+        names = ["X", "Y", "Z", "R"]
+        for i in range(4):
+            rows.append(ft.Row([
+                ft.Text(names[i], size=12, color=pal.get("text", "#FFF"), width=22),
+                self.bars[i], self.axis_lbls[i]],
+                spacing=8))
+        btn_grid = ft.Row(self.btn_dots, spacing=5, wrap=True)
+        return ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.Text(_t("gp_title"), size=16, weight=ft.FontWeight.BOLD,
+                            color=pal.get("text", "#FFF")),
+                    ft.Container(expand=True),
+                    self.status],
+                    spacing=8),
+                ft.Text(f"{_t('gp_engine')}: {self.state['engine']}",
+                        size=11, color=pal.get("text_sec", "#A0A0A0")),
+                ft.Container(height=4),
+                ft.Text(_t("gp_axes"), size=12, color=pal.get("text_sec", "#A0A0A0")),
+                ft.Column(rows, spacing=6),
+                ft.Text(_t("gp_buttons"), size=12, color=pal.get("text_sec", "#A0A0A0")),
+                btn_grid,
+            ], spacing=6),
+            bgcolor=pal.get("card", "#1D1830"), padding=14, border_radius=14,
+        )
+
+    def _apply(self, r):
+        ft = self.ft
+        pal = self.pal
+        try:
+            self.state.update(r)
+            for i in range(4):
+                a = float(r["axes"][i]) if i < len(r["axes"]) else 0.0
+                a = max(-1.0, min(1.0, a))
+                self.bars[i].value = (a + 1.0) / 2.0
+                self.axis_lbls[i].value = f"{a:+.2f}"
+            btns = int(r.get("buttons", 0) or 0)
+            for i in range(16):
+                on = bool(btns >> i & 1)
+                self.btn_dots[i].bgcolor = pal.get("accent", "#8A63FF") if on \
+                    else pal.get("card", "#1D1830")
+            self.status.value = "OK"
+            self.status.color = "#4FDF8F"
+            for c in ([self.status] + self.axis_lbls):
                 try:
-                    page.update()
+                    c.update()
                 except Exception:
                     pass
-            except Exception:
-                traceback.print_exc()
-                break
-            time.sleep(PAD_POLL_MS / 1000.0)
-
-    def on_rescan(ev=None):
-        refresh_devices()
-        try:
-            page.update()
+            for c in (self.bars + self.btn_dots):
+                try:
+                    c.update()
+                except Exception:
+                    pass
         except Exception:
             pass
 
-    rescan_btn = ft.ElevatedButton(T("pad_rescan"), icon=ft.Icons.REFRESH,
-                                   on_click=on_rescan,
-                                   style=ft.ButtonStyle(
-                                       bgcolor=C("accent_dim"),
-                                       color=C("text")))
+    def _loop(self):
+        miss = 0
+        while self._alive:
+            r = _pad_poll()
+            if r:
+                self._apply(r)
+                miss = 0
+            else:
+                miss += 1
+                if miss == 1:
+                    try:
+                        self.status.value = _t("gp_none")
+                        self.status.color = self.pal.get("text_sec", "#A0A0A0")
+                        self.status.update()
+                    except Exception:
+                        pass
+            time.sleep(0.05)
 
-    refresh_devices()
-    if not live["started"]:
-        live["started"] = True
-        try:
-            page.run_thread(poll_loop)
-        except Exception:
-            threading.Thread(target=poll_loop, daemon=True).start()
+    def stop(self):
+        self._alive = False
 
-    return ft.Container(
-        content=ft.Column(
-            [
-                ft.Row([ft.Text(T("tab_pad"), size=24,
-                                weight=ft.FontWeight.BOLD, color=C("text")),
-                        ft.Container(expand=True),
-                        ft.Text(f'{T("pad_backend")}: {backend}', size=12,
-                                color=C("text_sec")),
-                        rescan_btn]),
-                ft.Container(height=10),
-                body,
-            ],
-            spacing=10,
-        ),
-        padding=20, expand=True,
-    )
+# ------------------------- СОВПАДЕНИЯ -------------------------------
 
+def _steam_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "ContRolleR/1.10"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        return json.loads(r.read().decode("utf-8"))
 
-# ---------- что совпадает ----------
+def _owned_games(key, steamid):
+    url = ("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
+           f"?key={key}&steamid={steamid}&include_appinfo=1"
+           "&include_played_free_games=1&format=json")
+    d = _steam_get(url)
+    resp = (d.get("response") or {})
+    if "games" not in resp:
+        return None          # приватные «Детали игры»
+    return resp.get("games") or []
 
-def _my_steam():
-    m = _M()
+def compare_libs(my_key, my_id, friend_id):
+    """Возвращает (общие, только у друга) или None, если друг скрыт.
+    Любая сетевая ошибка превращается в ('error', ...) — не бросается."""
     try:
-        st = (m.load_settings() if m else None) or {}
-    except Exception:
-        st = {}
-    st = st.get("steam") or {}
-    return st.get("key") or "", st.get("steamid") or ""
+        return _compare_libs_raw(my_key, my_id, friend_id)
+    except Exception as ex:
+        return ("error", str(ex))
 
+def _compare_libs_raw(my_key, my_id, friend_id):
+    mine = _owned_games(my_key, my_id)
+    if mine is None:
+        return ("error", "my")
+    theirs = _owned_games(my_key, friend_id)
+    if theirs is None:
+        return ("private", None)
+    mmap = {g.get("appid"): g for g in mine}
+    both, only = [], []
+    for g in theirs:
+        aid = g.get("appid")
+        if aid in mmap:
+            both.append({"appid": aid, "name": g.get("name") or f"App {aid}",
+                         "h1": mmap[aid].get("playtime_forever", 0),
+                         "h2": g.get("playtime_forever", 0)})
+        else:
+            only.append({"appid": aid, "name": g.get("name") or f"App {aid}",
+                         "h2": g.get("playtime_forever", 0)})
+    both.sort(key=lambda x: -max(x["h1"], x["h2"]))
+    only.sort(key=lambda x: -x["h2"])
+    ex = _jload("extras_state.json", {})
+    if not isinstance(ex, dict):
+        ex = {}
+    ex["compared"] = int(ex.get("compared", 0) or 0) + 1
+    _jsave("extras_state.json", ex)
+    return ("ok", (both[:25], only[:15]))
 
-def _friend_entries():
-    """[(id, подпись)] из friends.json — с именами из main, если живы."""
-    d = _read_json(os.path.join(_data_dir(), "friends.json"), {})
-    ids = d.get("friends") or []
+# ------------------------- ВИШЛИСТ ----------------------------------
+
+def wish_add(entry):
+    entry = str(entry or "").strip()
+    m = None
+    import re as _re
+    mm = _re.search(r"(?:store\.steampowered\.com/app/|/app/)(\d+)", entry)
+    if mm:
+        m = mm.group(1)
+    elif entry.isdigit():
+        m = entry
+    if not m:
+        return None
+    wl = _jload("extras_wishlist.json", [])
+    if not isinstance(wl, list):
+        wl = []
+    if not any(str(w.get("appid")) == m for w in wl):
+        wl.append({"appid": int(m), "added": time.strftime("%Y-%m-%d")})
+        _jsave("extras_wishlist.json", wl)
+    return m
+
+def wish_check():
+    wl = _jload("extras_wishlist.json", [])
     out = []
-    m = _M()
-    for fid in ids:
-        label = fid
-        if m is not None and hasattr(m, "friend_title"):
-            try:
-                label = m.friend_title(fid)
-            except Exception:
-                pass
-        out.append((fid, label))
+    for w in wl:
+        aid = w.get("appid")
+        info = {"appid": aid, "name": f"App {aid}", "disc": None, "price": None}
+        try:
+            url = (f"https://store.steampowered.com/api/appdetails"
+                   f"?appids={aid}&cc=ru&filters=price_overview")
+            d = _steam_get(url)
+            po = ((d.get(str(aid)) or {}).get("data") or {}).get("price_overview")
+            if po:
+                info["name"] = None
+                info["disc"] = po.get("discount_percent", 0)
+                info["price"] = po.get("final_formatted", "")
+            else:
+                info["free"] = True
+        except Exception:
+            pass
+        out.append(info)
     return out
 
+# ------------------------- ТРЕКЕР СЕССИЙ ----------------------------
 
-def _fetch_owned(api_key, steamid):
-    url = ("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
-           f"?key={api_key}&steamid={steamid}"
-           "&include_appinfo=true&include_played_free_games=true&format=json")
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read())
-    resp_obj = data.get("response") or {}
-    if "games" not in resp_obj:
-        return None  # профиль закрыт
-    return {g.get("appid"): (g.get("name") or f'appid {g.get("appid")}',
-                             (g.get("playtime_forever") or 0) / 60.0)
-            for g in resp_obj["games"]}
+def sess_state():
+    return _jload("extras_sessions.json", {"running": None, "log": []})
 
+def sess_start(game):
+    d = sess_state()
+    d["running"] = {"game": game.strip() or "Игра",
+                    "start": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "_t": time.time()}
+    _jsave("extras_sessions.json", d)
+    return d
 
+def sess_stop():
+    d = sess_state()
+    r = d.get("running")
+    if not r:
+        return d
+    sec = max(0, int(time.time() - float(r.get("_t", time.time()))))
+    d.setdefault("log", []).append({"game": r.get("game", "Игра"),
+                                    "start": r.get("start"), "sec": sec})
+    d["running"] = None
+    _jsave("extras_sessions.json", d)
+    return d
 
-
-def build_match_view(page):
-    friends = _friend_entries()
-    status = ft.Text("", size=13, color=C("text_sec"))
-    result = ft.Column([], spacing=6)
-
-    options = [ft.dropdown.Option(fid, text=f"{label} · {fid[:8]}…")
-               for fid, label in friends] or \
-              [ft.dropdown.Option("—", text=T("match_select"))]
-    dd = ft.Dropdown(options=options, value=options[0].key if options else None,
-                     text_size=14, color=C("text"), border_color=C("accent_dim"),
-                     fill_color=C("card"), expand=True)
-
-    btn = ft.ElevatedButton(T("match_check"), icon=ft.Icons.COMPARE_ARROWS,
-                            on_click=lambda e: on_check(),
-                            style=ft.ButtonStyle(bgcolor=C("accent_dim"),
-                                                 color=C("text")))
-
-    body = ft.Container(
-        content=ft.Column(
-            [
-                ft.Text(T("tab_match"), size=24, weight=ft.FontWeight.BOLD,
-                        color=C("text")),
-                ft.Container(height=6),
-                ft.Text(T("match_intro"), size=13, color=C("text_sec")),
-                ft.Container(height=10),
-                ft.Row([ft.Text(T("match_select"), size=14, color=C("text")),
-                        dd]),
-                ft.Container(height=8),
-                btn,
-                ft.Container(height=4),
-                status,
-                result,
-            ],
-            spacing=8,
-        ),
-        padding=20, expand=True,
-    )
-
-    def on_check(ev=None):
-        api_key, my_sid = _my_steam()
-        fid = dd.value
-        if not api_key or not (my_sid or "").strip().isdigit() \
-                or not fid or fid == "—":
-            status.value = T("match_need_key")
-            status.color = C("accent")
-            try:
-                page.update()
-            except Exception:
-                pass
-            return
-        status.value = T("match_loading")
-        result.controls = []
+def sess_week():
+    import datetime as _dt
+    week = _dt.date.today() - _dt.timedelta(days=7)
+    d = sess_state()
+    totals = {}
+    for s in d.get("log", []):
         try:
-            page.update()
+            if (s.get("start") or "")[:10] >= week.isoformat():
+                g = s.get("game", "Игра")
+                totals[g] = totals.get(g, 0) + int(s.get("sec", 0))
         except Exception:
             pass
+    return sorted(totals.items(), key=lambda kv: -kv[1])[:10]
 
-        def worker():
+# ------------------------- АВТОЗАПУСК -------------------------------
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_NAME = "ContRolleR"
+
+def _autostart_cmd():
+    exe = sys.executable or "python"
+    script = ""
+    try:
+        script = os.path.abspath(sys.modules["__main__"].__file__)
+    except Exception:
+        script = os.path.join(os.getcwd(), "main.py")
+    if exe.lower().endswith(("python.exe", "pythonw.exe")):
+        return f'"{exe}" "{script}"'
+    return f'"{script}"'
+
+def autostart_state():
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY)
+        try:
+            winreg.QueryValueEx(k, _RUN_NAME)
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            k.Close()
+    except Exception:
+        return False
+
+def autostart_set(on):
+    import winreg
+    k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE)
+    try:
+        if on:
+            winreg.SetValueEx(k, _RUN_NAME, 0, winreg.REG_SZ, _autostart_cmd())
+        else:
             try:
-                theirs = _fetch_owned(api_key, fid)
-                mine = None
-                m = _M()
-                if m is not None and hasattr(m, "load_from_cache"):
-                    mine = m.load_from_cache()
-                if mine is None:
-                    d = _read_json(os.path.join(_data_dir(),
-                                                "steam_cache.json"), {})
-                    mine = d.get("games") or []
-                mine_map = {g.get("appid"): (g.get("name") or f'appid {g.get("appid")}',
-                                             (g.get("playtime_forever") or 0) / 60.0)
-                            for g in mine or []}
-                if theirs is None:
-                    status.value = T("match_private")
-                elif not mine_map:
-                    status.value = T("match_need_key")
-                else:
-                    common = sorted(
-                        ((app, mine_map[app][0], mine_map[app][1],
-                          theirs[app][1]) for app in mine_map if app in theirs),
-                        key=lambda r: -(r[2] + r[3]))
-                    only_friend = sorted(
-                        ((app, n, t) for app, (n, t) in theirs.items()
-                         if app not in mine_map),
-                        key=lambda r: -r[2])[:15]
-                    hour_word = T("match_hours")
-                    result.controls = [
-                        ft.Text(f'{T("match_common")}: {len(common)}',
-                                size=16, weight=ft.FontWeight.BOLD,
-                                color=C("text")),
-                    ]
-                    for app, name, t_mine, t_theirs in common[:25]:
-                        result.controls.append(ft.Text(
-                            f"• {name}  —  {t_mine:.0f} {hour_word} / "
-                            f"{t_theirs:.0f} {hour_word}",
-                            size=13, color=C("text"), selectable=True))
-                    if only_friend:
-                        result.controls.append(ft.Container(height=8))
-                        result.controls.append(ft.Text(
-                            f'{T("match_peek")}:', size=16,
-                            weight=ft.FontWeight.BOLD, color=C("text")))
-                        for app, name, t in only_friend:
-                            result.controls.append(ft.Text(
-                                f"• {name}  —  {t:.0f} {hour_word}",
-                                size=13, color=C("text_sec"), selectable=True))
-                    status.value = ""
-                    saved = _read_json(PAD_FILE, {})
-                    if not saved.get("match_done"):
-                        saved["match_done"] = 1
-                        _write_json(PAD_FILE, saved)
-            except Exception:
-                traceback.print_exc()
-                status.value = T("match_error")
+                winreg.DeleteValue(k, _RUN_NAME)
+            except FileNotFoundError:
+                pass
+    finally:
+        k.Close()
+
+# ------------------------- ВКЛАДКА ----------------------------------
+
+def build_tab(page, PAL, T=None):
+    """Вкладка «Бонус». При любой ошибке возвращает карточку с текстом."""
+    try:
+        return _build_inner(page, PAL)
+    except Exception as ex:
+        import traceback
+        print("Бонус: ошибка отрисовки вкладки:", ex)
+        traceback.print_exc()
+        try:
+            import flet as ft
+            return ft.Container(
+                content=ft.Column([
+                    ft.Icon(ft.Icons.ERROR_OUTLINE, size=40, color="#FF7B7B"),
+                    ft.Text("Не удалось открыть вкладку «Бонус»", size=18,
+                            weight=ft.FontWeight.BOLD, color=PAL.get("text", "#FFF")),
+                    ft.Text(f"{type(ex).__name__}: {ex}", size=12,
+                            color=PAL.get("text_sec", "#A0A0A0"),
+                            text_align=ft.TextAlign.CENTER, width=380),
+                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                alignment=ft.alignment.center, expand=True,
+            )
+        except Exception:
+            raise
+
+def _build_inner(page, PAL):
+    import flet as ft
+    _track_lang()
+    stats = update_achievements()
+    streak = update_streak()
+    ach = _jload("extras_achievements.json", {})
+    if not isinstance(ach, dict):
+        ach = {}
+
+    # --- значок «i» с объяснением вкладки ---
+    def show_info(e=None):
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(_t("info_tip"), size=17, weight=ft.FontWeight.BOLD,
+                          color=PAL.get("text", "#FFF")),
+            content=ft.Container(
+                ft.Text(_t("info_body"), size=13, color=PAL.get("text", "#FFF")),
+                width=440),
+            actions=[ft.TextButton(_t("ok"), on_click=lambda ev: _close_dlg(page, dlg))],
+        )
+        _open_dlg(page, dlg)
+
+    info_btn = ft.IconButton(
+        ft.Icons.INFO_OUTLINED, icon_color=PAL.get("text_sec", "#A0A0A0"),
+        tooltip=_t("info_tip"), on_click=show_info)
+
+    header = ft.Row([
+        ft.Text(_t("tab_title"), size=26, weight=ft.FontWeight.BOLD,
+                color=PAL.get("text", "#FFF")),
+        ft.Container(expand=True),
+        info_btn,
+    ])
+
+    cards = []
+
+    # --- достижения ---
+    ach_items = []
+    all_defs = _ACH_ALL()
+    ach_got = sum(1 for ad, _ic, _tg, _fn in all_defs if ad in ach)
+    for aid, icon, target, fn in all_defs:
+        try:
+            cur = min(int(fn(stats)[0]), target)
+        except Exception:
+            cur = 0
+        got = aid in ach
+        names = _ACH_TEXT if _lang() == "ru" else _ACH_TEXT_EN
+        nm, ds = names.get(aid, (aid, ""))
+        ach_items.append(ft.Row([
+            ft.Text(icon, size=20),
+            ft.Column([
+                ft.Text(nm, size=13, weight=ft.FontWeight.BOLD,
+                        color=PAL.get("text", "#FFF") if got else PAL.get("text_sec", "#A0A0A0")),
+                ft.Text(f"{ds}" + (f" · {_t('unlocked')}: {ach[aid].get('date', '')}" if got else ""),
+                        size=11, color=PAL.get("text_sec", "#A0A0A0")),
+                ft.ProgressBar(value=(1.0 if got else (cur / target if target else 0)),
+                               width=220, height=6,
+                               color=PAL.get("accent", "#8A63FF") if got else "#55505F",
+                               bgcolor="#33303D"),
+            ], spacing=3),
+        ], spacing=10))
+    cards.append(ft.Container(
+        content=ft.Column([
+            ft.Text(f"{_t('ach_title')} — {_t('unlocked')}: {ach_got}/{len(all_defs)}",
+                    size=16, weight=ft.FontWeight.BOLD,
+                    color=PAL.get("text", "#FFF"))] + ach_items, spacing=10),
+        bgcolor=PAL.get("card", "#1D1830"), padding=14, border_radius=14))
+
+    # --- стрик ---
+    cards.append(ft.Container(
+        content=ft.Row([
+            ft.Column([
+                ft.Text(f"{_t('streak_title')} 🔥", size=16, weight=ft.FontWeight.BOLD,
+                        color=PAL.get("text", "#FFF")),
+                ft.Text(f"{_t('streak_cur')}: {streak.get('cur', 0)} · "
+                        f"{_t('streak_best')}: {streak.get('best', 0)}",
+                        size=12, color=PAL.get("text_sec", "#A0A0A0")),
+            ]),
+        ]),
+        bgcolor=PAL.get("card", "#1D1830"), padding=14, border_radius=14))
+
+    # --- тестер геймпада ---
+    pad = PadTester(PAL)
+    cards.append(pad.build())
+
+    # --- совпадения ---
+    match_out = ft.Text("", size=12, color=PAL.get("text_sec", "#A0A0A0"))
+    friend_field = ft.TextField(label=_t("match_hint"), width=260,
+                                color=PAL.get("text", "#FFF"))
+
+    def do_match(e=None):
+        s = _settings().get("steam") or {}
+        key = s.get("key") or s.get("steam_key")
+        my_id = s.get("steamid") or s.get("steam_id")
+        fid = (friend_field.value or "").strip()
+        if not key or not my_id:
+            match_out.value = _t("match_nokey")
+        elif len(fid) != 17 or not fid.isdigit():
+            match_out.value = _t("match_need")
+        else:
+            match_out.value = "…"
             try:
-                page.update()
+                match_out.update()
             except Exception:
                 pass
-
-        try:
-            page.run_thread(worker)
-        except Exception:
+            def worker():
+                try:
+                    res = compare_libs(key, my_id, fid)
+                except Exception as ex2:
+                    res = ("err", str(ex2))
+                def done():
+                    if res[0] == "ok":
+                        both, only = res[1]
+                        if not both and not only:
+                            match_out.value = _t("match_none")
+                        else:
+                            lines = []
+                            if both:
+                                lines.append(_t("match_both") + ":")
+                                lines += [f"• {g['name']}" for g in both[:10]]
+                            if only:
+                                lines.append(_t("match_only") + ":")
+                                lines += [f"• {g['name']}" for g in only[:5]]
+                            match_out.value = "\n".join(lines)
+                    elif res[0] == "private":
+                        match_out.value = _t("match_private")
+                    else:
+                        match_out.value = _t("match_none")
+                    try:
+                        match_out.update()
+                    except Exception:
+                        pass
+                try:
+                    page.run_thread(done)
+                except Exception:
+                    threading.Thread(target=done, daemon=True).start()
             threading.Thread(target=worker, daemon=True).start()
 
-    return body
+    cards.append(ft.Container(
+        content=ft.Column([
+            ft.Text("🔍 " + _t("match_title"), size=16, weight=ft.FontWeight.BOLD,
+                    color=PAL.get("text", "#FFF")),
+            ft.Row([friend_field,
+                    ft.ElevatedButton(_t("match_btn"), on_click=do_match,
+                                      color="#FFFFFF",
+                                      bgcolor=PAL.get("accent", "#8A63FF"))], spacing=8),
+            match_out,
+        ], spacing=8),
+        bgcolor=PAL.get("card", "#1D1830"), padding=14, border_radius=14))
 
+    # --- вишлист ---
+    wish_field = ft.TextField(label=_t("wish_hint"), width=260,
+                              color=PAL.get("text", "#FFF"))
+    wish_out = ft.Text("", size=12, color=PAL.get("text_sec", "#A0A0A0"))
 
-# ---------- вкладка целиком ----------
-
-def extras_view(page, back_to_steam=None):
-    """Вкладка «Бонус». Возвращает control для content_area в main.py."""
-    recheck_achievements()
-    rows = achievement_rows()
-    done = sum(1 for r in rows if r["done"])
-
-    ach_column = ft.Column([], spacing=10, scroll=ft.ScrollMode.AUTO,
-                           expand=True)
-
-    def build_ach():
-        ach_column.controls = []
-        for r in rows:
-            if r["done"]:
-                tail = ft.Row([ft.Icon(ft.Icons.VERIFIED, color=C("accent"),
-                                       size=20),
-                               ft.Text(f'{r["date"]} · {T("ach_done_on")}',
-                                       size=12, color=C("text_sec"))],
-                              spacing=8)
-            else:
-                tail = ft.Row(
-                    [ft.ProgressBar(
-                        value=min(1.0, r["value"] / r["goal"]) if r["goal"]
-                        else 1.0,
-                        bar_height=6, color=C("accent"),
-                        bgcolor=C("accent_dim"), expand=True),
-                     ft.Text(T("ach_locked"), size=12, color=C("text_sec"))],
-                    spacing=10)
-            ach_column.controls.append(
-                ft.Container(
-                    content=ft.Row(
-                        [
-                            ft.Container(
-                                content=ft.Text(r["ico"], size=22),
-                                width=46, height=46, border_radius=23,
-                                bgcolor=C("accent_dim") if not r["done"]
-                                else C("accent"),
-                                alignment=ft.alignment.center,
-                            ),
-                            ft.Column(
-                                [
-                                    ft.Text(ach_T(r["key"]), size=15,
-                                            weight=ft.FontWeight.BOLD,
-                                            color=C("text")),
-                                    ft.Text(ach_T(r["key"] + "_d"), size=12,
-                                            color=C("text_sec")),
-                                    ft.Container(height=2),
-                                    tail,
-                                ],
-                                spacing=2, expand=True,
-                            ),
-                        ],
-                        spacing=12,
-                    ),
-                    bgcolor=C("card"), border_radius=14, padding=14,
-                ))
-        ach_column.controls.insert(0, ft.Text(
-            f'{T("ach_opened")}: {done} / {len(rows)}', size=15,
-            weight=ft.FontWeight.BOLD, color=C("text")))
-
-    build_ach()
-
-    pad_box = build_pad_view(page)
-    match_box = build_match_view(page)
-
-    tabs = {"ach": None, "pad": None, "match": None}
-    holder = ft.Container(content=ach_column, expand=True)
-
-    def pick(key):
-        holder.content = (ach_column if key == "ach"
-                          else pad_box if key == "pad" else match_box)
-        for k in tabs:
-            tabs[k].bgcolor = C("accent") if k == key else C("accent_dim")
-            tabs[k].opacity = 1.0 if k == key else 0.85
+    def do_wish_add(e=None):
+        m = wish_add(wish_field.value)
+        if m:
+            wish_out.value = f"AppID {m} — OK"
+            wish_field.value = ""
+        else:
+            wish_out.value = _t("match_need")
         try:
+            wish_out.update()
+        except Exception:
+            pass
+
+    def do_wish_check(e=None):
+        wish_out.value = "…"
+        try:
+            wish_out.update()
+        except Exception:
+            pass
+        def worker():
+            rows = []
+            try:
+                for w in wish_check():
+                    if w.get("disc"):
+                        rows.append(f"• App {w['appid']}: {_t('wish_disc')} -{w['disc']}% "
+                                    f"({w.get('price') or ''})")
+                    elif w.get("free"):
+                        rows.append(f"• App {w['appid']}: {_t('wish_free')}")
+                    else:
+                        rows.append(f"• App {w['appid']}: {_t('wish_nodisc')}")
+            except Exception as ex2:
+                rows = [f"• {ex2}"]
+            def done():
+                wish_out.value = "\n".join(rows) or _t("wish_nodisc")
+                try:
+                    wish_out.update()
+                except Exception:
+                    pass
+            try:
+                page.run_thread(done)
+            except Exception:
+                threading.Thread(target=done, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
+
+    cards.append(ft.Container(
+        content=ft.Column([
+            ft.Text("🎁 " + _t("wish_title"), size=16, weight=ft.FontWeight.BOLD,
+                    color=PAL.get("text", "#FFF")),
+            ft.Row([wish_field,
+                    ft.ElevatedButton(_t("wish_add"), on_click=do_wish_add,
+                                      color="#FFFFFF",
+                                      bgcolor=PAL.get("accent", "#8A63FF")),
+                    ft.ElevatedButton(_t("wish_check"), on_click=do_wish_check,
+                                      color="#FFFFFF",
+                                      bgcolor=PAL.get("accent", "#8A63FF"))], spacing=8),
+            wish_out,
+        ], spacing=8),
+        bgcolor=PAL.get("card", "#1D1830"), padding=14, border_radius=14))
+
+    # --- трекер сессий ---
+    sess_field = ft.TextField(label=_t("sess_hint"), width=220,
+                              color=PAL.get("text", "#FFF"))
+    sess_out = ft.Text("", size=12, color=PAL.get("text_sec", "#A0A0A0"))
+
+    def do_sess(e=None):
+        d = sess_state()
+        if d.get("running"):
+            d = sess_stop()
+            rows = [f"• {g}: {sec // 3600} ч {sec % 3600 // 60} мин"
+                    for g, sec in sess_week()]
+            sess_out.value = (_t("sess_week") + ":\n" + "\n".join(rows)) if rows else _t("sess_week")
+        else:
+            d = sess_start(sess_field.value)
+            sess_out.value = f"{_t('sess_running')}: {d['running']['game']}"
+        try:
+            sess_out.update()
+        except Exception:
+            pass
+
+    cards.append(ft.Container(
+        content=ft.Column([
+            ft.Text("⏱ " + _t("sess_title"), size=16, weight=ft.FontWeight.BOLD,
+                    color=PAL.get("text", "#FFF")),
+            ft.Row([sess_field,
+                    ft.ElevatedButton(_t("sess_start"), on_click=do_sess,
+                                      color="#FFFFFF",
+                                      bgcolor=PAL.get("accent", "#8A63FF"))], spacing=8),
+            sess_out,
+        ], spacing=8),
+        bgcolor=PAL.get("card", "#1D1830"), padding=14, border_radius=14))
+
+    # --- автозапуск ---
+    auto_sw = ft.Switch(value=autostart_state(), active_color=PAL.get("accent", "#8A63FF"))
+
+    def do_auto(e):
+        try:
+            autostart_set(bool(e.control.value))
+        except Exception:
+            e.control.value = not bool(e.control.value)
+        try:
+            auto_sw.update()
+        except Exception:
+            pass
+
+    auto_sw.on_change = do_auto
+    cards.append(ft.Container(
+        content=ft.Row([
+            ft.Column([
+                ft.Text("⚙ " + _t("auto_title"), size=16, weight=ft.FontWeight.BOLD,
+                        color=PAL.get("text", "#FFF")),
+                ft.Text(_t("auto_on"), size=12, color=PAL.get("text_sec", "#A0A0A0")),
+            ]),
+            ft.Container(expand=True),
+            auto_sw,
+        ]),
+        bgcolor=PAL.get("card", "#1D1830"), padding=14, border_radius=14))
+
+    return ft.Column([header] + cards, spacing=12, scroll=ft.ScrollMode.AUTO, expand=True)
+
+
+# ------------------------- ДИАЛОГИ (совместимость) ------------------
+
+def _open_dlg(page, dlg):
+    try:
+        page.open(dlg)
+    except Exception:
+        try:
+            page.dialog = dlg
+            dlg.open = True
             page.update()
         except Exception:
             pass
 
-    tabs["ach"] = ft.ElevatedButton(T("tab_ach"), on_click=lambda e: pick("ach"),
-                                    style=ft.ButtonStyle(bgcolor=C("accent"),
-                                                         color=C("text")))
-    tabs["pad"] = ft.ElevatedButton(T("tab_pad"), on_click=lambda e: pick("pad"),
-                                    style=ft.ButtonStyle(bgcolor=C("accent_dim"),
-                                                         color=C("text")))
-    tabs["match"] = ft.ElevatedButton(T("tab_match"),
-                                      on_click=lambda e: pick("match"),
-                                      style=ft.ButtonStyle(bgcolor=C("accent_dim"),
-                                                           color=C("text")))
-
-    return ft.Container(
-        content=ft.Column(
-            [
-                ft.Row(tabs.values(), spacing=8),
-                ft.Container(height=8),
-                holder,
-            ],
-            spacing=10,
-        ),
-        padding=20, expand=True,
-    )
+def _close_dlg(page, dlg):
+    try:
+        page.close(dlg)
+    except Exception:
+        try:
+            dlg.open = False
+            page.update()
+        except Exception:
+            pass

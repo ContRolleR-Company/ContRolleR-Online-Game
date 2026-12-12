@@ -37,6 +37,7 @@ import urllib.parse
 import http.server
 import winreg
 import weather  # модуль вкладки «Погода» (файл weather.py рядом)
+import extras   # модуль вкладки «Бонус»: ачивки, геймпад, совпадения
 import updater
 def resource_path(name):
     """Путь к файлу ресурса: работает и при запуске из Python,
@@ -318,8 +319,9 @@ FRIENDS_SERVER_URL = ""   # адрес сервера друзей — впиш�
 SESSION_STARTED = time.time()
 
 SETTINGS_FILE = _data_file("settings.json")
-APP_VERSION = "1.9.0"          # <-- поднимай при каждом выпуске обновления
+APP_VERSION = "1.10.1"          # <-- поднимай при каждом выпуске обновления
 UPDATE_STATE = {"available": None}   # манифест доступного обновления
+LANG_REOPEN = {"flag": False}  # одноразовый флаг: после смены языка открыть «Язык»
 
 # ==== 1.4 ЗВУКИ УВЕДОМЛЕНИЙ ====
 # Звуки генерируются кодом при запуске — никаких внешних файлов,
@@ -615,6 +617,30 @@ UI = {
         "fr": "Time App",
         "tr": "Time App",
         "it": "Time App",
+    },
+    'sidebar_extras': {
+        "ru": "Бонус",
+        "uk": "Бонус",
+        "en": "Extras",
+        "es": "Extras",
+        "pt": "Extras",
+        "de": "Extras",
+        "pl": "Bonus",
+        "fr": "Bonus",
+        "tr": "Ekstralar",
+        "it": "Extra",
+    },
+    'chat_sys_spam': {
+        "ru": "Слишком быстро! Подожди пару секунд",
+        "uk": "Занадто швидко! Зачекай пару секунд",
+        "en": "Too fast! Wait a couple of seconds",
+        "es": "¡Demasiado rápido! Espera un par de segundos",
+        "pt": "Rápido demais! Espere alguns segundos",
+        "de": "Zu schnell! Warte ein paar Sekunden",
+        "pl": "Za szybko! Poczekaj chwilę",
+        "fr": "Trop vite ! Attends quelques secondes",
+        "tr": "Çok hızlı! Birkaç saniye bekle",
+        "it": "Troppo veloce! Aspetta un paio di secondi",
     },
     'sidebar_updates': {
         "ru": "Обновления",
@@ -1898,11 +1924,20 @@ def list_windows_drives():
     try:
         import ctypes
         k32 = ctypes.windll.kernel32
-        buf = ctypes.create_unicode_buffer(1024)
-        if k32.GetLogicalDriveStringsW(1023, buf):
-            for d in buf.value.split("\x00"):
+        buf = ctypes.create_unicode_buffer(2048)
+        n = k32.GetLogicalDriveStringsW(2047, buf)
+        if n:
+            # ВАЖНО: .value обрезает список по первому нулевому символу,
+            # поэтому читаем сырые байты целиком — так видны ВСЕ диски.
+            raw = ctypes.string_at(ctypes.addressof(buf), int(n) * 2)
+            for d in raw.decode("utf-16-le", errors="ignore").split("\x00"):
                 if not d or not d.endswith("\\"):
                     continue
+                try:
+                    if k32.GetDriveTypeW(ctypes.c_wchar_p(d)) == 5:
+                        continue  # CD/DVD-привод — игры туда не ставят
+                except Exception:
+                    pass
                 free = ctypes.c_ulonglong(0)
                 total = ctypes.c_ulonglong(0)
                 if k32.GetDiskFreeSpaceExW(ctypes.c_wchar_p(d),
@@ -2920,7 +2955,7 @@ def build_music_view(page):
 
 # ================= 7. НАСТРОЙКИ (шестерёнка) =================
 
-def build_settings_view(page, current_theme, on_pick):
+def build_settings_view(page, current_theme, on_pick, on_lang_applied=None, open_tab=None):
     swatches = {
         "dark": ["#0A0A0A", "#14101F", "#1E1A2E"],
         "light": ["#F4F4FA", "#E8E6F4", "#E2DEF0"],
@@ -3101,11 +3136,19 @@ def build_settings_view(page, current_theme, on_pick):
 
     def apply_lang(code):
         set_lang(code)
+        if on_lang_applied:
+            # мгновенная пересборка вкладки тем же приёмом, что и у темы;
+            # флаг заставит switch() открыть подвкладку «Язык»
+            try:
+                LANG_REOPEN["flag"] = True
+                on_lang_applied()
+            except Exception:
+                pass
+            return
         lang_col.content = build_lang_col()
         btn_look.text = T("tab_look")
         btn_acc.text = T("tab_account")
         btn_lang.text = T("tab_lang")
-        update_sidebar()
         pick_tab("lang")
         try:
             page.update()
@@ -3144,6 +3187,9 @@ def build_settings_view(page, current_theme, on_pick):
             stack.update()
         except Exception:
             pass
+
+    if open_tab in ("look", "account", "lang"):
+        pick_tab(open_tab)
 
     return ft.Column(
         [
@@ -4014,6 +4060,26 @@ def build_friends_view_inner(page):
         def do_send(e=None):
             raw = (msg_field.value or "").strip()
             if not raw:
+                return
+            # анти-спам: не чаще, чем раз в CHAT_MIN_INTERVAL (extras.py)
+            if not extras.chat_can_send():
+                try:
+                    h = load_chat()
+                    spam_txt = T("chat_sys_spam")
+                    if not (h and h[-1].get("from") == "sys"
+                            and h[-1].get("text") == spam_txt
+                            and time.time() - h[-1].get("t", 0) < 5):
+                        h.append({"from": "sys", "text": spam_txt,
+                                  "t": time.time()})
+                        save_chat(h)
+                    msg_field.value = ""
+                    render()
+                    try:
+                        list_col.update()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
                 return
             masked = raw
             for i, (tok, ch) in enumerate(EMOJI):
@@ -5846,6 +5912,7 @@ def main(page: ft.Page):
                 spacing=4,
             ),
             padding=14,
+            width=76,
             border_radius=14,
             bgcolor=PAL["accent_dim"] if active else ft.Colors.TRANSPARENT,
             shadow=ft.BoxShadow(
@@ -5889,6 +5956,8 @@ def main(page: ft.Page):
                 make_btn(T("sidebar_friends"), ft.Icons.GROUP, "friends"),
                 ft.Container(height=14),
                 make_btn(T("sidebar_time"), ft.Icons.TIMER, "timeapp"),
+                ft.Container(height=14),
+                make_btn(T("sidebar_extras"), ft.Icons.EXTENSION, "extras"),
                 ft.Container(expand=True),
                 upd_btn,
                 ft.Container(height=14),
@@ -5927,6 +5996,24 @@ def main(page: ft.Page):
             target = build_music_view(page)
         elif name == "timeapp":
             target = build_timeapp_view(page)
+        elif name == "extras":
+            try:
+                target = extras.build_tab(page, PAL, T)
+            except Exception as ex:
+                import traceback
+                print("Бонус: ошибка открытия вкладки:", ex)
+                traceback.print_exc()
+                target = ft.Container(
+                    content=ft.Column([
+                        ft.Icon(ft.Icons.ERROR_OUTLINE, size=40, color="#FF7B7B"),
+                        ft.Text("Не удалось открыть вкладку «Бонус»", size=18,
+                                weight=ft.FontWeight.BOLD, color=PAL["text"]),
+                        ft.Text(f"{type(ex).__name__}: {ex}", size=12,
+                                color=PAL["text_sec"],
+                                text_align=ft.TextAlign.CENTER, width=380),
+                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                    alignment=ft.alignment.center, expand=True,
+                )
         elif name == "friends":
             target = build_friends_view(page)
         elif name == "account":
@@ -5934,10 +6021,14 @@ def main(page: ft.Page):
         elif name == "updates":
             target = build_updates_view(page, update_sidebar)
         elif name == "settings":
+            reopen_lang = bool(LANG_REOPEN.get("flag"))
+            LANG_REOPEN["flag"] = False
             target = build_settings_view(
                 page,
                 next(k for k, v in PALETTES.items() if v is PAL or v == PAL),
                 on_theme_pick,
+                on_lang_applied=lambda: switch("settings"),
+                open_tab="lang" if reopen_lang else None,
             )
         else:  # weather
             target = weather.weather_view(page, lambda: switch("steam"))
