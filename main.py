@@ -40,6 +40,7 @@ import weather  # модуль вкладки «Погода» (файл weather
 import extras   # модуль вкладки «Бонус»: ачивки, геймпад, совпадения
 import levels   # система уровней: XP за пребывание, эмблемы, карточка профиля
 import updater
+import localnet  # локальная сеть: заявки и чат между ПК
 def resource_path(name):
     """Путь к файлу ресурса: работает и при запуске из Python,
     и внутри exe, собранного PyInstaller (--onefile)."""
@@ -3620,6 +3621,12 @@ def presence_status(fid):
         except Exception:
             i = 0
         return PRESENCE[i]
+    # друг в одной сети и его ContRolleR открыт — горит зелёным
+    try:
+        if localnet.is_online(fid):
+            return PRESENCE[0]
+    except Exception:
+        pass
     p = friend_profile(fid) or {}
     ls = p.get("last_seen") or 0
     if not ls:
@@ -3728,9 +3735,92 @@ def friends_bootstrap():
         print(f"Друзья: тестовый бот {BOT_ID} (NN Bot) отправил заявку")
     _friends_save(d)
     threading.Thread(target=basefriend_sync, daemon=True).start()
+    # локальная сеть: анонсы, приём заявок и чата между ПК
+    try:
+        localnet.start(my_id=my_friends_id(),
+                       name=_net_display_name(),
+                       steamid=_my_steamid(),
+                       on_event=net_event)
+    except Exception as ex:
+        print("Локальная сеть не стартовала:", ex)
 
 FRIEND_PROFILES.update({BOT_ID: {'name': 'NN Bot', 'steamid': BOT_STEAMID,
                           'avatar_b64': BOT_AVATAR_B64}})
+
+def _net_display_name():
+    # ник для анонса по сети: из профиля, иначе — свой ID
+    try:
+        st = load_settings()
+        nm = ((st.get("profile") or {}).get("name")
+              or (st.get("account") or {}).get("name") or "").strip()
+        if nm:
+            return nm
+    except Exception:
+        pass
+    return my_friends_id()
+
+
+def net_event(kind, ev):
+    """События локальной сети: заявка, ответ, отмена, чат."""
+    try:
+        fid = ev.get("from") or ""
+        if not fid:
+            return
+        d = _friends_data()
+        d.setdefault("friends", [])
+        d.setdefault("incoming", [])
+        d.setdefault("outgoing", [])
+        if kind == "invite":
+            if fid in d["friends"] or fid in d["incoming"] or fid in d["outgoing"]:
+                return
+            twin = twin_check(fid, d)
+            if twin:
+                return
+            d["incoming"].append(fid)
+            if ev.get("name"):
+                FRIEND_PROFILES[fid] = {
+                    "name": ev.get("name"), "steamid": ev.get("steamid") or ""}
+        elif kind == "accept":
+            if fid in d["outgoing"]:
+                d["outgoing"].remove(fid)
+            if fid not in d["friends"]:
+                d["friends"].append(fid)
+            if ev.get("name"):
+                FRIEND_PROFILES[fid] = {
+                    "name": ev.get("name"), "steamid": ev.get("steamid") or ""}
+        elif kind == "deny":
+            if fid in d["outgoing"]:
+                d["outgoing"].remove(fid)
+        elif kind == "cancel":
+            if fid in d["incoming"]:
+                d["incoming"].remove(fid)
+        elif kind == "chat":
+            text = (ev.get("text") or "").strip()
+            if not text:
+                return
+            d.setdefault("chats", {}).setdefault(fid, []).append(
+                {"from": fid, "text": text, "t": time.time()})
+        else:
+            return
+        _friends_save(d)
+        if kind == "chat":
+            try:
+                if (OPEN_CHAT_STATE.get("fid") == fid
+                        and OPEN_CHAT_STATE.get("render")):
+                    OPEN_CHAT_STATE["render"]()
+            except Exception:
+                pass
+            try:
+                show_message_popup(fid, text)
+            except Exception:
+                pass
+        try:
+            play_notify("friend" if kind != "chat" else "msg")
+        except Exception:
+            pass
+    except Exception as ex:
+        print("Сеть: событие не обработано:", ex)
+
 
 def build_friends_view(page):
     """Страховка: вкладка «Друзья» открывается всегда — при любой ошибке
@@ -3836,13 +3926,12 @@ def build_friends_view_inner(page):
         d["outgoing"].append(fid)
         save(d)
         add_field.value = ""
-        if FRIENDS_SERVER_URL:
-            threading.Thread(target=send_invite_net, args=(d, fid),
-                             daemon=True).start()
-            set_msg("Заявка отправлена!")
-        else:
-            set_msg("Сохранено локально. Сеть друзей заработает, "
-                    "когда мы подключим сервер.")
+        ok = localnet.send("invite", fid,
+                           name=_net_display_name(),
+                           steamid=_my_steamid())
+        set_msg("Заявка отправлена по локальной сети!" if ok else
+                "Друг не в сети — заявка уйдёт, как только "
+                "он откроет ContRolleR")
         refresh()
 
     def accept(fid):
@@ -3858,6 +3947,8 @@ def build_friends_view_inner(page):
             d["friends"].append(fid)
         save(d)
         set_msg(f"{fid} теперь у тебя в друзьях!")
+        localnet.send("accept", fid, name=_net_display_name(),
+                      steamid=_my_steamid())
         refresh()
         threading.Thread(target=basefriend_sync,
                          daemon=True).start()
@@ -3870,6 +3961,7 @@ def build_friends_view_inner(page):
             if fid not in d["rejected"]:
                 d["rejected"].append(fid)
             save(d)
+            localnet.send("deny", fid)
             set_msg(f"{fid} — заявка отклонена, пользователь внесён в BaseFriend")
             refresh()
             threading.Thread(target=basefriend_sync,
@@ -3879,6 +3971,16 @@ def build_friends_view_inner(page):
         d = data()
         d["friends"] = [f for f in d["friends"] if f != fid]
         save(d)
+        refresh()
+
+    def cancel_req(fid):
+        # отмена зависшей заявки: снимается и здесь, и у второй стороны
+        d = data()
+        if fid in d["outgoing"]:
+            d["outgoing"].remove(fid)
+            save(d)
+        localnet.send("cancel", fid)
+        set_msg(f"Заявка к {fid} отменена")
         refresh()
 
 
@@ -4250,6 +4352,12 @@ def build_friends_view_inner(page):
                 return
             save_chat(h)
             msg_field.value = ""
+            # реальное сообщение (не системное) уходит по локальной сети
+            if core:
+                try:
+                    localnet.send("chat", fid, text=t, ts=time.time())
+                except Exception:
+                    pass
             render()
             try:
                 list_col.update()
@@ -4284,6 +4392,7 @@ def build_friends_view_inner(page):
             threading.Thread(target=reply, daemon=True).start()
 
         msg_field.on_submit = do_send
+        OPEN_CHAT_STATE["render"] = render
 
         render()
         # строка присутствия: у бота — его статус, у людей — «был(а) в сети»
@@ -4412,7 +4521,14 @@ def build_friends_view_inner(page):
                 content=ft.Row([friend_avatar_widget(fid, radius=14),
                                 ft.Text(f"{T('sent_pending')} "
                                         f"{friend_title(fid)} ({fid})",
-                                        color=PAL["text_sec"])], spacing=8),
+                                        color=PAL["text_sec"],
+                                        expand=True),
+                                ft.IconButton(ft.Icons.CLOSE,
+                                              icon_color="#FF7B7B",
+                                              tooltip="Отменить заявку",
+                                              on_click=lambda e, f=fid:
+                                                  cancel_req(f))],
+                               spacing=8),
                 bgcolor=PAL["card"], padding=12, border_radius=12, width=420))
         return [
             ft.Text(T("friends_title"), size=26, weight=ft.FontWeight.BOLD,
